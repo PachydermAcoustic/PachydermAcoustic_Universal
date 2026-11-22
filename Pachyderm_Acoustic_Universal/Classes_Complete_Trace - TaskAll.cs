@@ -1,4 +1,4 @@
-﻿//'Pachyderm-Acoustic: Geometrical Acoustics for Rhinoceros (GPL)   
+//'Pachyderm-Acoustic: Geometrical Acoustics for Rhinoceros (GPL)   
 //' 
 //'This file is part of Pachyderm-Acoustic. 
 //' 
@@ -228,6 +228,7 @@ namespace Pachyderm_Acoustic
 
         ValueTask Prime;
         List<ValueTask> MainRays = new List<ValueTask>();
+        private Task RayCompletion;
 
         /// <summary>
         /// Inherited member. Divides the simulation into tasks, and begins.
@@ -252,11 +253,14 @@ namespace Pachyderm_Acoustic
                     MainRays.Add(t);
                 }
 
-                Task.Run(async () => 
+                RayCompletion = Task.Run(async () => 
                 {   
-                    for (int i = 0; i < MainRays.Count; i++) await MainRays[i];
-                    conclude = true;
-                    _ts = DateTime.Now - _st;
+                    try { await Task.WhenAll(MainRays.Select(ray => ray.AsTask())); }
+                    finally
+                    {
+                        conclude = true;
+                        _ts = DateTime.Now - _st;
+                    }
                 });
             }
             else
@@ -269,6 +273,10 @@ namespace Pachyderm_Acoustic
         /// Called by Pach_RunSim_Command. Indicates whether or not the simulation has completed.
         /// </summary>
         /// <returns>Returns running if any threads in this simulation are still running. Returns stopped if all have stopped.</returns>
+        /// <summary>Wait for a fixed-ray simulation started with Begin and observe worker failures.</summary>
+        public Task WaitForFixedRayCompletionAsync() => fixedRayCompletion
+            ?? throw new InvalidOperationException("Start a fixed-ray simulation before waiting for it.");
+
         public override System.Threading.ThreadState ThreadState()
         {
             if (!conclude) return System.Threading.ThreadState.Running;

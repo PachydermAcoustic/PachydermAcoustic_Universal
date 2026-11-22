@@ -200,7 +200,7 @@ namespace Pachyderm_Acoustic
 
             public static double Sound_Pressure_Level_A(double[] unweighted_SPL)
             {
-                double[] AFactors = new double[8] { Math.Pow(10, (-26.2 / 10)), Math.Pow(10, (-16.1 / 10)), Math.Pow(10, (-8.6 / 10)), Math.Pow(10, (-3.2 / 10)), 1, Math.Pow(10, (1.2 / 10)), Math.Pow(10, (1 / 10)), Math.Pow(10, (-1.1 / 10)) };
+                double[] AFactors = new double[8] { Math.Pow(10, (-26.2 / 10)), Math.Pow(10, (-16.1 / 10)), Math.Pow(10, (-8.6 / 10)), Math.Pow(10, (-3.2 / 10)), 1, Math.Pow(10, (1.2 / 10)), Math.Pow(10, (1.0 / 10)), Math.Pow(10, (-1.1 / 10)) };
                 if (unweighted_SPL.Length == 24)
                     AFactors = ThirdOctaveCenters().Select(frequency =>
                     {

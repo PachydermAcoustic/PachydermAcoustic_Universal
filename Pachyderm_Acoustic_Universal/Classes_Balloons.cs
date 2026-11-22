@@ -30,6 +30,7 @@ namespace Pachyderm_Acoustic
         {
             public Topology[] m_HareMesh;
             public Topology m_DisplayMesh;
+            private readonly int? previewBand;
             public float CurrentAlt, CurrentAzi, CurrentAxi;
             protected Hare.Geometry.Point CurrentPos = new Hare.Geometry.Point(0, 0, 0);
             protected string SWL;
@@ -39,8 +40,16 @@ namespace Pachyderm_Acoustic
             public Balloon()
             { }
 
-            public Balloon(string[] ballooncodes, Hare.Geometry.Point Center) //, double[] SWL
+            public Balloon(string[] ballooncodes, Hare.Geometry.Point Center)
+                : this(ballooncodes, Center, ballooncodes.Length == 24 ? 13 : 4)
             {
+            }
+
+            public Balloon(string[] ballooncodes, Hare.Geometry.Point Center, int displayBand)
+            {
+                if (displayBand < 0 || displayBand >= ballooncodes.Length)
+                    throw new ArgumentOutOfRangeException(nameof(displayBand));
+                previewBand = displayBand;
                 string[][][] balloons = new string[ballooncodes.Length][][];
                 Code = ballooncodes;
 
@@ -173,7 +182,7 @@ namespace Pachyderm_Acoustic
                     //foreach (Hare.Geometry.Point[] Poly in list) m_HareMesh[oct].Add_Polygon(Poly);
                     m_HareMesh[oct].Build_Topology(list.ToArray());
                     m_HareMesh[oct].Finish_Topology();
-                    if (oct == (ballooncodes.Length == 24 ? 13 : 4))
+                    if (oct == displayBand)
                     {
                         m_DisplayMesh = new Topology(new Hare.Geometry.Point(Minx, Miny, Minz), new Hare.Geometry.Point(Maxx, Maxy, Maxz));
                         foreach (Hare.Geometry.Point[] Poly in list) m_DisplayMesh.Add_Polygon(Poly);
@@ -473,14 +482,15 @@ namespace Pachyderm_Acoustic
 
             public void Update_Position(Hare.Geometry.Point Center)
             {
-                for (int i = 0; i < m_HareMesh[m_HareMesh.Length == 24 ? 13 : 4].Vertex_Count; i++)
+                Topology referenceMesh = m_HareMesh[previewBand ?? (m_HareMesh.Length == 24 ? 13 : 4)];
+                for (int i = 0; i < referenceMesh.Vertex_Count; i++)
                 {
-                    Point Po = m_HareMesh[m_HareMesh.Length == 24 ? 13 : 4][i];
+                    Point Po = referenceMesh[i];
                     Point P = new Point(Po.x, Po.y, Po.z) / 90; //new Point((float)(Po.x + Center.x - CurrentPos.x), (float)(Po.y + Center.y - CurrentPos.y), (float)(Po.z + Center.z - CurrentPos.z));
                     m_DisplayMesh.Set_Vertex(i, P);
                 }
                 Update_Aim();
-                for (int i = 0; i < m_HareMesh[m_HareMesh.Length == 24 ? 13 : 4].Vertex_Count; i++)
+                for (int i = 0; i < referenceMesh.Vertex_Count; i++)
                 {
                     Point Po = m_DisplayMesh[i];
                     Point P = new Point((float)(Po.x + Center.x), (float)(Po.y + Center.y), (float)(Po.z + Center.z)); //new Point((float)(Po.x + Center.x - CurrentPos.x), (float)(Po.y + Center.y - CurrentPos.y), (float)(Po.z + Center.z - CurrentPos.z));
