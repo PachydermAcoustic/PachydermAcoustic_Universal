@@ -274,7 +274,7 @@ namespace Pachyderm_Acoustic
         /// </summary>
         /// <returns>Returns running if any threads in this simulation are still running. Returns stopped if all have stopped.</returns>
         /// <summary>Wait for a fixed-ray simulation started with Begin and observe worker failures.</summary>
-        public Task WaitForFixedRayCompletionAsync() => fixedRayCompletion
+        public Task WaitForFixedRayCompletionAsync() => RayCompletion
             ?? throw new InvalidOperationException("Start a fixed-ray simulation before waiting for it.");
 
         public override System.Threading.ThreadState ThreadState()
