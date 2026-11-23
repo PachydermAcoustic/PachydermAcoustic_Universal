@@ -1,6 +1,7 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 	<PropertyGroup>
-		<TargetFrameworks>net7.0;net48</TargetFrameworks>
+    <UseRhinoEto Condition="'$(UseRhinoEto)' == '' and '$(SolutionName)' == 'Pachyderm_Desktop'">false</UseRhinoEto>
+		<TargetFramework>net7.0</TargetFramework>
 		<OutputType>Library</OutputType>
 		<RootNamespace>Pachyderm_Acoustic</RootNamespace>
 		<GenerateAssemblyInfo>false</GenerateAssemblyInfo>
@@ -25,10 +26,6 @@
 	<ItemGroup>
 		<PackageReference Include="HDF.PInvoke.1.10" Version="1.10.612" />
 		<PackageReference Include="MathNet.Numerics" Version="5.0.0" />
-		<PackageReference Include="System.Threading.Tasks.Extensions" Version="4.5.4" Condition="'$(TargetFramework)' == 'net48'" />
-	</ItemGroup>
-	<ItemGroup Condition="'$(TargetFramework)' == 'net48'">
-		<PackageReference Include="System.Runtime.CompilerServices.Unsafe" Version="6.0.0" />
 	</ItemGroup>
 	<ItemGroup>
 		<Compile Remove="Classes_Complete_Trace-PachydermNest.cs" />
@@ -51,7 +48,7 @@
 		</Content>
 	</ItemGroup>
 	<ItemGroup>
-		<Reference Include="Eto">
+		<Reference Include="Eto" Condition="'$(UseRhinoEto)' != 'false' and Exists('..\..\..\..\..\..\..\..\Program Files\Rhino 8\System\Eto.dll')"><Private>false</Private>
 			<HintPath>..\..\..\..\..\..\..\..\Program Files\Rhino 8\System\Eto.dll</HintPath>
 		</Reference>
 	</ItemGroup>
@@ -59,4 +56,33 @@
 		<FileVersion>2.6.0.20</FileVersion>
 		<AssemblyVersion>2.6.0.20</AssemblyVersion>
 	</PropertyGroup>
+	<ItemGroup>
+		<PackageReference Include="Eto.Forms" Version="2.8.3" ExcludeAssets="runtime" PrivateAssets="all" />
+	</ItemGroup>
+  <!-- The NuGet and Rhino Eto assemblies have different identities. Never share compiled outputs or reference caches. -->
+  <PropertyGroup Condition="'$(UseRhinoEto)' == 'false'">
+    <OutputPath>bin\Standalone\$(Platform)\$(Configuration)\</OutputPath>
+    <IntermediateOutputPath>obj\Standalone\$(Platform)\$(Configuration)\</IntermediateOutputPath>
+  </PropertyGroup>
+  <!-- NuGet restores project references without their build-only AdditionalProperties. -->
+  <Target Name="UseHostEtoReference" AfterTargets="ResolveLockFileReferences" BeforeTargets="ResolveAssemblyReferences"
+          Condition="'$(UseRhinoEto)' != 'false' and Exists('..\..\..\..\..\..\..\..\Program Files\Rhino 8\System\Eto.dll')">
+    <ItemGroup>
+      <_NuGetEtoReference Include="@(Reference->WithMetadataValue('NuGetPackageId', 'Eto.Forms'))" />
+      <Reference Remove="@(_NuGetEtoReference);Eto" />
+      <Reference Include="Eto" HintPath="..\..\..\..\..\..\..\..\Program Files\Rhino 8\System\Eto.dll" Private="false" />
+    </ItemGroup>
+  </Target>
+  <Target Name="ValidateHostEtoReference" BeforeTargets="CoreCompile" DependsOnTargets="ResolveReferences"
+          Condition="'$(UseRhinoEto)' != 'false'">
+    <ItemGroup>
+      <_ResolvedHostEto Include="@(ReferencePath)" Condition="'%(Filename)' == 'Eto'" />
+    </ItemGroup>
+    <Error Condition="'@(_ResolvedHostEto)' == ''" Text="The host Eto reference was not resolved. Build standalone applications with UseRhinoEto=false." />
+    <GetAssemblyIdentity AssemblyFiles="@(_ResolvedHostEto)">
+      <Output TaskParameter="Assemblies" ItemName="_HostEtoIdentity" />
+    </GetAssemblyIdentity>
+    <Error Condition="'%(_HostEtoIdentity.PublicKeyToken)' != '552281e97c755530'"
+           Text="A Rhino library must reference the signed host Eto assembly. The standalone NuGet Eto assembly cannot be used here." />
+  </Target>
 </Project>
