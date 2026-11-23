@@ -1202,7 +1202,7 @@ namespace Pachyderm_Acoustic
                         Pn = Pnf * Attenuation;
                     }
 
-                    public void reset()
+                    public virtual void reset()
                     {
                         Pnf = 0; Pn = 0; Pn_1 = 0;
                     }

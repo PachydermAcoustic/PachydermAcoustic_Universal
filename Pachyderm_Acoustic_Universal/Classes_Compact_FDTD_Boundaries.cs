@@ -368,6 +368,12 @@ namespace Pachyderm_Acoustic
                         base.Complete_Boundary();
                     }
 
+                    public override void reset()
+                    {
+                        base.reset();
+                        foreach (IIR_DIF filter in filters) filter.Reset();
+                    }
+
                     public override void UpdateP()
                     {
                         double p2 = 0.0;
@@ -408,6 +414,7 @@ namespace Pachyderm_Acoustic
                     public abstract double g_b_term();                  // memory term using g^n
                     public abstract void Update(double Pnf, double Pn_1);// advance states using (Pnf - Pn_1)
                     public abstract void SetCourant(double lambda);     // allow updating if needed
+                    public virtual void Reset() { }
                 }
 
                 public sealed class DIF_IWB_2p : IIR_DIF
@@ -533,6 +540,11 @@ namespace Pachyderm_Acoustic
                     {
                         lambda = (newLambda > 0.0) ? newLambda : 1.0;
                         a_b = lambda * b0 * M;
+                    }
+
+                    public override void Reset()
+                    {
+                        Array.Clear(s, 0, s.Length);
                     }
 
                     public override double g_b_term()
