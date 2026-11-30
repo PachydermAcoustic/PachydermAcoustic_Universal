@@ -32,7 +32,7 @@ namespace Pachyderm_Acoustic
         {
             public partial class Acoustic_Compact_FDTD : Simulation_Type
             {
-                Scene Rm;
+                protected readonly Scene Rm;
                 public double tmax;       //seconds
                 private double rho0 = 1.21;    //density of air kg/m^3
                 public double dt;
@@ -41,7 +41,7 @@ namespace Pachyderm_Acoustic
                 public Node[][][] PFrame;            //pressure scalar field initialisation
                 Vector[] Dir = new Vector[13];
                 Point[] Orig = new Point[13];
-                double fmax;
+                protected readonly double fmax;
                 protected AABB Bounds;
                 protected AABB Bounds_Inner;
                 PML Layers;
@@ -123,6 +123,7 @@ namespace Pachyderm_Acoustic
                     if (GT == GridType.Freefield)
                     {
                         Build_Freefield_FVM13(ref xDim, ref yDim, ref zDim, PML, mindimx, mindimy, mindimz);
+                        SD.SetFreefieldPowerReference(fmax, dx, dy, dz, dt, Rm.Sound_speed(0), Rm.Rho_C(0));
                         SD.Connect_Grid_Freefield(PFrame, Bounds, dx, dy, dz, tmax, dt, no_of_Layers);
                         Mic.Connect_Grid_UniqueOnly_Freefield(PFrame, Bounds, dx, tmax, dt, no_of_Layers);
                     }
@@ -136,6 +137,7 @@ namespace Pachyderm_Acoustic
                     {
                         //TODO: Build a custom lab with freefield condition at bottom boundary...
                         Build_TransparencyLaboratory_FVM13(ref xDim, ref yDim, ref zDim, PML, SampleOrigin, mindimx, mindimy, mindimz);
+                        SD.SetFreefieldPowerReference(fmax, dx, dy, dz, dt, Rm.Sound_speed(0), Rm.Rho_C(0));
                         SD.Connect_Grid_Laboratory(PFrame, Bounds, Bounds_Inner, dx, dy, dz, tmax, dt, no_of_Layers);
                         Mic.Connect_Grid_UniqueOnly_Laboratory(PFrame, Bounds, dx, tmax, dt, no_of_Layers);
                     }
@@ -143,6 +145,7 @@ namespace Pachyderm_Acoustic
                     {
                         Hare.Geometry.Point Origin = (Rm_in.Max() + Rm.Min()) / 2;
                         Build_ScatteringLaboratory_FVM13(ref xDim, ref yDim, ref zDim, PML, Origin, mindimx, mindimy, mindimz);
+                        SD.SetFreefieldPowerReference(fmax, dx, dy, dz, dt, Rm.Sound_speed(0), Rm.Rho_C(0));
                         SD.Connect_Grid_Laboratory(PFrame, Bounds, Bounds, dx, dy, dz, tmax, dt, no_of_Layers);
                         Mic.Connect_Grid_UniqueOnly_Laboratory(PFrame, Bounds, dx, tmax, dt, no_of_Layers);
                     }
@@ -1546,6 +1549,17 @@ namespace Pachyderm_Acoustic
                 double f;
                 List<Hare.Geometry.Point> Loc;
                 List<double[]> SWL;
+                readonly List<double[]> sourcePower;
+                readonly List<int> waveformIndices = new List<int>();
+                readonly List<double> sourceWeights = new List<double>();
+                readonly bool calibrateFreefieldPower;
+                double monopoleDrivePerRootWatt;
+                double exteriorPressureScale;
+                double soundSpeed;
+                readonly HashSet<Acoustic_Compact_FDTD.Node> exteriorNodes = new HashSet<Acoustic_Compact_FDTD.Node>();
+                double maximumFrequency;
+                readonly List<int> sourceIndices = new List<int>();
+                readonly List<double> nodeGains = new List<double>();
                 Signal_Type S;
                 double w;
                 double tmax;
@@ -1566,29 +1580,66 @@ namespace Pachyderm_Acoustic
                 }
 
                 public Signal_Driver_Compact(Signal_Type S_in, double freq, double w_in, Source[] Loc_in)
+                    : this(S_in, freq, w_in, Loc_in, false)
                 {
+                }
+
+                public Signal_Driver_Compact(Signal_Type S_in, double freq, double w_in, Source[] Loc_in, bool calibrateFreefieldPower)
+                {
+                    this.calibrateFreefieldPower = calibrateFreefieldPower;
                     Loc = new List<Point>();
-                    SWL = new List<double[]>();
+                    SWL = sourcePower = new List<double[]>();
                     delays = new List<int>();
                     S = S_in;
                     f = freq;
                     w = w_in;
                     for (int i = 0; i < Loc_in.Length; i++)
                     {
-                        if (Loc_in[i].Type() == "Line Source")
+                        if (Loc_in[i] is LineSource line)
                         {
-                            for(int h = 0; h < (Loc_in[i] as LineSource).Samples.Length; h++)
+                            int first = Loc.Count;
+                            for (int h = 0; h < line.Samples.Length; h++)
                             {
-                                Loc.AddRange((Loc_in[i] as LineSource).Samples[h]);
-                                for (int j = 0; j < (Loc_in[i] as LineSource).Samples[h].Length; j++) SWL.Add((Loc_in[i] as LineSource).SoundPower);
+                                Loc.AddRange(line.Samples[h]);
+                                for (int j = 0; j < line.Samples[h].Length; j++) SWL.Add(line.SoundPower);
+                            }
+                            if (calibrateFreefieldPower)
+                            {
+                                for (int j = first; j < Loc.Count; j++)
+                                {
+                                    waveformIndices.Add(first);
+                                    sourceWeights.Add(1.0 / (Loc.Count - first));
+                                }
                             }
                         }
                         else
-                        { 
+                        {
+                            if (calibrateFreefieldPower)
+                            {
+                                waveformIndices.Add(Loc.Count);
+                                sourceWeights.Add(1);
+                            }
                             Loc.Add(Loc_in[i].Origin);
                             SWL.Add(Loc_in[i].SoundPower);
                         }
                     }
+                }
+
+                public void SetFreefieldPowerReference(double maximumFrequency, double dx, double dy, double dz,
+                    double dt, double soundSpeed, double airImpedance)
+                {
+                    if (!calibrateFreefieldPower) return;
+                    this.maximumFrequency = maximumFrequency;
+                    this.soundSpeed = soundSpeed;
+
+                    // Each staggered RDD plane has one node per 2dy by 2dz area.
+                    double cellVolume = 4 * dx * dy * dz;
+                    // For radiated power W, free-field pressure times distance is sqrt(W * rho*c / (4*pi)).
+                    // The discrete wave equation adds dt² times the monopole term averaged over its cell.
+                    monopoleDrivePerRootWatt = Math.Sqrt(4 * Math.PI * airImpedance) *
+                        Math.Pow(soundSpeed * dt, 2) / cellVolume;
+                    // Exterior sources prescribe incident pressure at the visible grid faces.
+                    exteriorPressureScale = Math.Sqrt(airImpedance / (4 * Math.PI)) / monopoleDrivePerRootWatt;
                 }
 
                 public void Connect_Grid_Freefield(Acoustic_Compact_FDTD.Node[][][] Frame, AABB Bounds, double dx, double dy, double dz, double _tmax, double _dt, int no_of_Layers)
@@ -1601,27 +1652,31 @@ namespace Pachyderm_Acoustic
                     Y = new List<int>();
                     Z = new List<int>();
 
-                    List<Point> TempLOC = Loc;
-                    List<double[]> TempSWL = SWL;
-                    Loc = new List<Point>();
                     SWL = new List<double[]>();
+                    sourceIndices.Clear();
+                    nodeGains.Clear();
+                    exteriorNodes.Clear();
+                    delays.Clear();
+                    delayshortcut = 0;
 
-                    for (int i = 0; i < TempLOC.Count; i++)
+                    for (int i = 0; i < Loc.Count; i++)
                     {
-                        int[] loc = Acoustic_Compact_FDTD.RDD_Location(Bounds.Min_PT, TempLOC[i], dx, dy, dz);
-                        //X.Add((int)Math.Floor((TempLOC[i].x - Bounds.Min_PT.x) / (dx)));// + (int)(no_of_Layers) / Utilities.Numerics.rt2);
-                        X.Add(loc[0]);
-                        if (X[X.Count-1] >= Frame.Length || X[X.Count-1] < 0) continue;
-                        //Y.Add((int)Math.Floor((TempLOC[i].y - Bounds.Min_PT.y) / (dx * Utilities.Numerics.rt2)));// + no_of_Layers / 2;
-                        Y.Add(loc[1]);
-                        if (Y[Y.Count-1] >= Frame[X[i]].Length || Y[Y.Count-1] < 0) continue;
-                        //Z.Add((int)Math.Floor((TempLOC[i].z - Bounds.Min_PT.z) / (dx * Utilities.Numerics.rt2)));// + no_of_Layers / 2;
-                        Z.Add(loc[2]);
-                        if (Z[Z.Count-1] >= Frame[X[i]][Y[i]].Length || Z[Z.Count-1] < 0) continue;
-                        SrcNode.Add(Frame[X[X.Count-1]][Y[Y.Count-1]][Z[Z.Count-1]]);
-                        Loc.Add(TempLOC[i]);
-                        SWL.Add(TempSWL[i]);
+                        int[] location = Acoustic_Compact_FDTD.RDD_Location(Bounds.Min_PT, Loc[i], dx, dy, dz);
+                        int x = location[0], y = location[1], z = location[2];
+                        if (x < 0 || x >= Frame.Length) continue;
+                        if (y < 0 || y >= Frame[x].Length) continue;
+                        if (z < 0 || z >= Frame[x][y].Length) continue;
+                        X.Add(x);
+                        Y.Add(y);
+                        Z.Add(z);
+                        SrcNode.Add(Frame[x][y][z]);
                         delays.Add(0);
+                        SWL.Add(sourcePower[i]);
+                        if (calibrateFreefieldPower)
+                        {
+                            sourceIndices.Add(waveformIndices[i]);
+                            nodeGains.Add(sourceWeights[i]);
+                        }
                     }
 
                     Generate_Signal();
@@ -1631,14 +1686,20 @@ namespace Pachyderm_Acoustic
                 {
                     tmax = _tmax / 1000;
                     dt = _dt;
+                    double propagationSpeed = calibrateFreefieldPower ? soundSpeed : 343;
 
                     SrcNode = new List<Acoustic_Compact_FDTD.Node>();
                     X = new List<int>();
                     Y = new List<int>();
                     Z = new List<int>();
 
-                    List<double[]> TempSWL = SWL;
+                    List<double[]> TempSWL = sourcePower;
                     SWL = new List<double[]>();
+                    sourceIndices.Clear();
+                    nodeGains.Clear();
+                    exteriorNodes.Clear();
+                    delays.Clear();
+                    delayshortcut = 0;
 
                     //int[] minIndices = new int[3];
                     //int[] maxIndices = new int[3];
@@ -1700,9 +1761,15 @@ namespace Pachyderm_Acoustic
                             SrcNode.Add(Frame[x][y][z]);
                             delays.Add(0);
                             SWL.Add(TempSWL[i]);
+                            if (calibrateFreefieldPower)
+                            {
+                                sourceIndices.Add(waveformIndices[i]);
+                                nodeGains.Add(sourceWeights[i]);
+                            }
                         }
                         else
                         {
+                            int firstNode = SrcNode.Count;
                             // Source is outside - find all visible faces and iterate only over valid indices on those faces
                             // Check X-Min face (left face)
                             if (Loc[i].x < Inner_Bounds.Min_PT.x)
@@ -1724,9 +1791,17 @@ namespace Pachyderm_Acoustic
                                         SrcNode.Add(Frame[minX][y][z]);
                                         double d = (Loc[i] - Acoustic_Compact_FDTD.RDD_Location(Bounds.Min_PT, minX, y, z, dx, dy, dz)).Length();
                                         //double d = (Loc[i] - Acoustic_Compact_FDTD.RDD_Location(Bounds.Min_PT, x, y, z, dx, dx * Utilities.Numerics.rt2, dx * Utilities.Numerics.rt2)).Length();
-                                        double poweradj = Math.Log10(4 * Math.PI * d * d);
-                                        SWL.Add(new double[8]{TempSWL[i][0] + poweradj, TempSWL[i][1] + poweradj, TempSWL[i][2] + poweradj, TempSWL[i][3] + poweradj, TempSWL[i][4] + poweradj, TempSWL[i][5] + poweradj, TempSWL[i][6] + poweradj, TempSWL[i][7] + poweradj });
-                                        delays.Add((int)Math.Round((d / 343)/dt)); // Store delay for this source
+                                        if (calibrateFreefieldPower)
+                                        {
+                                            sourceIndices.Add(waveformIndices[i]);
+                                            nodeGains.Add(sourceWeights[i] * exteriorPressureScale / Math.Max(d, dx / 2));
+                                        }
+                                        else
+                                        {
+                                            double poweradj = Math.Log10(4 * Math.PI * d * d);
+                                            SWL.Add(new double[8]{TempSWL[i][0] + poweradj, TempSWL[i][1] + poweradj, TempSWL[i][2] + poweradj, TempSWL[i][3] + poweradj, TempSWL[i][4] + poweradj, TempSWL[i][5] + poweradj, TempSWL[i][6] + poweradj, TempSWL[i][7] + poweradj });
+                                        }
+                                        delays.Add((int)Math.Round((d / propagationSpeed)/dt)); // Store delay for this source
                                     }
                                 }
                             }
@@ -1751,9 +1826,17 @@ namespace Pachyderm_Acoustic
                                         SrcNode.Add(Frame[maxX][y][z]);
                                         double d = (Loc[i] - Acoustic_Compact_FDTD.RDD_Location(Bounds.Min_PT, maxX, y, z, dx, dy, dz)).Length();
                                         //double d = (Loc[i] - Acoustic_Compact_FDTD.RDD_Location(Bounds.Min_PT, x, y, z, dx, dx * Utilities.Numerics.rt2, dx * Utilities.Numerics.rt2)).Length();
-                                        double poweradj = Math.Log10(4 * Math.PI * d * d);
-                                        SWL.Add(new double[8] { TempSWL[i][0] + poweradj, TempSWL[i][1] + poweradj, TempSWL[i][2] + poweradj, TempSWL[i][3] + poweradj, TempSWL[i][4] + poweradj, TempSWL[i][5] + poweradj, TempSWL[i][6] + poweradj, TempSWL[i][7] + poweradj });
-                                        delays.Add((int)Math.Round((d / 343) / dt)); // Store delay for this source
+                                        if (calibrateFreefieldPower)
+                                        {
+                                            sourceIndices.Add(waveformIndices[i]);
+                                            nodeGains.Add(sourceWeights[i] * exteriorPressureScale / Math.Max(d, dx / 2));
+                                        }
+                                        else
+                                        {
+                                            double poweradj = Math.Log10(4 * Math.PI * d * d);
+                                            SWL.Add(new double[8] { TempSWL[i][0] + poweradj, TempSWL[i][1] + poweradj, TempSWL[i][2] + poweradj, TempSWL[i][3] + poweradj, TempSWL[i][4] + poweradj, TempSWL[i][5] + poweradj, TempSWL[i][6] + poweradj, TempSWL[i][7] + poweradj });
+                                        }
+                                        delays.Add((int)Math.Round((d / propagationSpeed) / dt)); // Store delay for this source
                                     }
                                 }
                             }
@@ -1777,9 +1860,17 @@ namespace Pachyderm_Acoustic
                                         SrcNode.Add(Frame[x][y][z]);
 
                                         double d = (Loc[i] - Acoustic_Compact_FDTD.RDD_Location(Bounds.Min_PT, x, y, z, dx, dy, dz)).Length();
-                                        double poweradj = Math.Log10(4 * Math.PI * d * d);
-                                        SWL.Add(new double[8] { TempSWL[i][0] + poweradj, TempSWL[i][1] + poweradj, TempSWL[i][2] + poweradj, TempSWL[i][3] + poweradj, TempSWL[i][4] + poweradj, TempSWL[i][5] + poweradj, TempSWL[i][6] + poweradj, TempSWL[i][7] + poweradj });
-                                        delays.Add((int)Math.Round((d / 343) / dt));
+                                        if (calibrateFreefieldPower)
+                                        {
+                                            sourceIndices.Add(waveformIndices[i]);
+                                            nodeGains.Add(sourceWeights[i] * exteriorPressureScale / Math.Max(d, dx / 2));
+                                        }
+                                        else
+                                        {
+                                            double poweradj = Math.Log10(4 * Math.PI * d * d);
+                                            SWL.Add(new double[8] { TempSWL[i][0] + poweradj, TempSWL[i][1] + poweradj, TempSWL[i][2] + poweradj, TempSWL[i][3] + poweradj, TempSWL[i][4] + poweradj, TempSWL[i][5] + poweradj, TempSWL[i][6] + poweradj, TempSWL[i][7] + poweradj });
+                                        }
+                                        delays.Add((int)Math.Round((d / propagationSpeed) / dt));
                                     }
                                 }
                             }
@@ -1803,9 +1894,17 @@ namespace Pachyderm_Acoustic
                                         SrcNode.Add(Frame[x][y][z]);
 
                                         double d = (Loc[i] - Acoustic_Compact_FDTD.RDD_Location(Bounds.Min_PT, x, y, z, dx, dy, dz)).Length();
-                                        double poweradj = Math.Log10(4 * Math.PI * d * d);
-                                        SWL.Add(new double[8] { TempSWL[i][0] + poweradj, TempSWL[i][1] + poweradj, TempSWL[i][2] + poweradj, TempSWL[i][3] + poweradj, TempSWL[i][4] + poweradj, TempSWL[i][5] + poweradj, TempSWL[i][6] + poweradj, TempSWL[i][7] + poweradj });
-                                        delays.Add((int)Math.Round((d / 343) / dt));
+                                        if (calibrateFreefieldPower)
+                                        {
+                                            sourceIndices.Add(waveformIndices[i]);
+                                            nodeGains.Add(sourceWeights[i] * exteriorPressureScale / Math.Max(d, dx / 2));
+                                        }
+                                        else
+                                        {
+                                            double poweradj = Math.Log10(4 * Math.PI * d * d);
+                                            SWL.Add(new double[8] { TempSWL[i][0] + poweradj, TempSWL[i][1] + poweradj, TempSWL[i][2] + poweradj, TempSWL[i][3] + poweradj, TempSWL[i][4] + poweradj, TempSWL[i][5] + poweradj, TempSWL[i][6] + poweradj, TempSWL[i][7] + poweradj });
+                                        }
+                                        delays.Add((int)Math.Round((d / propagationSpeed) / dt));
                                     }
                                 }
                             }
@@ -1831,9 +1930,17 @@ namespace Pachyderm_Acoustic
                                         SrcNode.Add(Frame[x][y][z]);
 
                                         double d = (Loc[i] - Acoustic_Compact_FDTD.RDD_Location(Bounds.Min_PT, x, y, z, dx, dy, dz)).Length();
-                                        double poweradj = Math.Log10(4 * Math.PI * d * d);
-                                        SWL.Add(new double[8] { TempSWL[i][0] + poweradj, TempSWL[i][1] + poweradj, TempSWL[i][2] + poweradj, TempSWL[i][3] + poweradj, TempSWL[i][4] + poweradj, TempSWL[i][5] + poweradj, TempSWL[i][6] + poweradj, TempSWL[i][7] + poweradj });
-                                        delays.Add((int)Math.Round((d / 343) / dt));
+                                        if (calibrateFreefieldPower)
+                                        {
+                                            sourceIndices.Add(waveformIndices[i]);
+                                            nodeGains.Add(sourceWeights[i] * exteriorPressureScale / Math.Max(d, dx / 2));
+                                        }
+                                        else
+                                        {
+                                            double poweradj = Math.Log10(4 * Math.PI * d * d);
+                                            SWL.Add(new double[8] { TempSWL[i][0] + poweradj, TempSWL[i][1] + poweradj, TempSWL[i][2] + poweradj, TempSWL[i][3] + poweradj, TempSWL[i][4] + poweradj, TempSWL[i][5] + poweradj, TempSWL[i][6] + poweradj, TempSWL[i][7] + poweradj });
+                                        }
+                                        delays.Add((int)Math.Round((d / propagationSpeed) / dt));
                                     }
                                 }
                             }
@@ -1859,16 +1966,27 @@ namespace Pachyderm_Acoustic
                                         SrcNode.Add(Frame[x][y][z]);
 
                                         double d = (Loc[i] - Acoustic_Compact_FDTD.RDD_Location(Bounds.Min_PT, x, y, z, dx, dy, dz)).Length();
-                                        double poweradj = Math.Log10(4 * Math.PI * d * d);
-                                        SWL.Add(new double[8] { TempSWL[i][0] + poweradj, TempSWL[i][1] + poweradj, TempSWL[i][2] + poweradj, TempSWL[i][3] + poweradj, TempSWL[i][4] + poweradj, TempSWL[i][5] + poweradj, TempSWL[i][6] + poweradj, TempSWL[i][7] + poweradj });
-                                        delays.Add((int)Math.Round((d / 343) / dt));
+                                        if (calibrateFreefieldPower)
+                                        {
+                                            sourceIndices.Add(waveformIndices[i]);
+                                            nodeGains.Add(sourceWeights[i] * exteriorPressureScale / Math.Max(d, dx / 2));
+                                        }
+                                        else
+                                        {
+                                            double poweradj = Math.Log10(4 * Math.PI * d * d);
+                                            SWL.Add(new double[8] { TempSWL[i][0] + poweradj, TempSWL[i][1] + poweradj, TempSWL[i][2] + poweradj, TempSWL[i][3] + poweradj, TempSWL[i][4] + poweradj, TempSWL[i][5] + poweradj, TempSWL[i][6] + poweradj, TempSWL[i][7] + poweradj });
+                                        }
+                                        delays.Add((int)Math.Round((d / propagationSpeed) / dt));
                                     }
                                 }
                             }
+                            if (calibrateFreefieldPower)
+                                for (int node = firstNode; node < SrcNode.Count; node++)
+                                    exteriorNodes.Add(SrcNode[node]);
                         }
                     }
 
-                    if (delays.Count != 0) 
+                    if (delays.Count != 0)
                         delayshortcut = delays.Min();
 
                     Generate_Signal();
@@ -1884,6 +2002,127 @@ namespace Pachyderm_Acoustic
                 private void Generate_Signal()
                 {
                     signal = new double[Loc.Count][];
+                    if (calibrateFreefieldPower)
+                    {
+                        if (monopoleDrivePerRootWatt <= 0)
+                            throw new InvalidOperationException("A free-field grid is required for the sound-power driver.");
+                        int sampleCount = (int)Math.Ceiling(tmax / dt);
+                        if (sampleCount < 1) return;
+                        var random = new Random();
+                        bool steady = S == Signal_Type.Sine_Tone || S == Signal_Type.SteadyState_Noise || S == Signal_Type.Spectrum;
+                        double binWidth = 1 / (dt * sampleCount);
+                        int positiveBinEnd = Math.Min((sampleCount + 1) / 2, (int)Math.Ceiling(maximumFrequency / binWidth));
+                        double pulseDelay = Math.Min(0.1, 0.1 * sampleCount * dt);
+                        var prototype = new System.Numerics.Complex[positiveBinEnd];
+                        double[] tone = null;
+                        if (S == Signal_Type.Sine_Tone && f > 0 && f <= maximumFrequency && f < 0.5 / dt)
+                        {
+                            tone = new double[sampleCount];
+                            double sumSquares = 0;
+                            for (int n = 0; n < sampleCount; n++)
+                            {
+                                tone[n] = Math.Sin(2 * Math.PI * f * n * dt);
+                                sumSquares += tone[n] * tone[n];
+                            }
+
+                            double phaseStep = 2 * Math.PI * f * dt;
+                            double dispersion_adjustment = 1 - phaseStep * phaseStep / 5;
+
+                            double scale = sumSquares > 0 ? monopoleDrivePerRootWatt * dispersion_adjustment * Math.Sqrt(sampleCount / sumSquares) : 0;
+                            for (int n = 0; n < sampleCount; n++) tone[n] *= scale;
+                        }
+                        else if (S == Signal_Type.SteadyState_Noise || S == Signal_Type.SS_Noise_Pulse)
+                        {
+                            var centeredNoise = new double[sampleCount];
+                            for (int n = 0; n < sampleCount; n++)
+                            {
+                                double envelope = S == Signal_Type.SS_Noise_Pulse
+                                    ? Math.Exp(-0.5 * Math.Pow((n - pulseDelay / dt) / w, 2))
+                                    : 1;
+                                centeredNoise[n] = envelope * (random.NextDouble() - 0.5);
+                            }
+                            prototype = Audio.Pach_SP.FFT_General(centeredNoise, 0);
+                        }
+                        else
+                        {
+                            for (int bin = 1; bin < positiveBinEnd; bin++)
+                            {
+                                double phase = S == Signal_Type.Spectrum
+                                    ? 2 * Math.PI * random.NextDouble()
+                                    : -2 * Math.PI * bin * binWidth * pulseDelay;
+                                if (S == Signal_Type.Sine_Pulse) phase -= Math.PI / 2;
+                                prototype[bin] = System.Numerics.Complex.FromPolarCoordinates(1, phase);
+                            }
+                        }
+
+                        foreach (int i in sourceIndices.Distinct())
+                        {
+                            double[] power = sourcePower[i]; // Watts per band.
+                            bool thirdOctave = power.Length == 24;
+                            double[] centers = thirdOctave ? Utilities.AcousticalMath.ThirdOctaveCenters() : Utilities.AcousticalMath.OctaveCenters();
+                            double edge = thirdOctave ? Math.Pow(2, 1.0 / 6) : Utilities.Numerics.rt2;
+                            double firstBandEdge = centers[0] / edge;
+                            // Preserve the low-frequency octave used by Eigen for room modes below
+                            // the first specified band. Use that first band's power as its reference.
+                            double lower = firstBandEdge / 2;
+                            var spectrum = S == Signal_Type.Sine_Tone ? null : new System.Numerics.Complex[sampleCount];
+                            signal[i] = new double[sampleCount];
+
+                            for (int band = -1; band < centers.Length && lower <= maximumFrequency; band++)
+                            {
+                                double upper = band < 0 ? firstBandEdge : band + 1 < centers.Length
+                                    ? Math.Sqrt(centers[band] * centers[band + 1])
+                                    : centers[band] * edge;
+                                double bandPower = power[Math.Max(0, band)];
+                                if (S == Signal_Type.Sine_Tone)
+                                {
+                                    if (tone != null && (band == -1 || f >= lower) && f < upper)
+                                    {
+                                        double amplitude = Math.Sqrt(bandPower);
+                                        for (int n = 0; n < sampleCount; n++) signal[i][n] = amplitude * tone[n];
+                                        break;
+                                    }
+                                }
+                                else if (bandPower > 0 && lower < maximumFrequency)
+                                {
+                                    int first = Math.Max(1, (int)Math.Ceiling(lower / binWidth));
+                                    int end = Math.Min(positiveBinEnd, (int)Math.Ceiling(upper / binWidth));
+                                    double sumSquares = 0;
+                                    for (int bin = first; bin < end; bin++)
+                                    {
+                                        double fraction = (bin * binWidth - lower) / (upper - lower);
+                                        double envelope = 1;
+                                        if (S == Signal_Type.Sine_Pulse)
+                                            envelope = Math.Exp(-0.5 * Math.Pow(4 * (fraction - 0.5), 2));
+                                        else if (S == Signal_Type.Gaussian_Pulse)
+                                            envelope = Math.Exp(-0.5 * Math.Pow(2 * Math.PI * bin * binWidth * w * dt, 2));
+                                        spectrum[bin] = prototype[bin] * envelope;
+                                        double magnitude = spectrum[bin].Magnitude;
+                                        sumSquares += magnitude * magnitude;
+                                    }
+
+                                    // The inverse FFT is unscaled. A conjugate pair contributes twice its squared
+                                    // magnitude to mean-square. For a pulse, use the energy of one second at band power.
+                                    // Retain only the bandwidth represented by this grid in a clipped edge band.
+                                    double coveredPower = bandPower * (Math.Min(upper, maximumFrequency) - lower) / (upper - lower);
+                                    double meanPower = steady ? coveredPower : coveredPower / (sampleCount * dt);
+                                    double scale = sumSquares > 0 ? monopoleDrivePerRootWatt * Math.Sqrt(meanPower / (2 * sumSquares)) : 0;
+                                    for (int bin = first; bin < end; bin++)
+                                    {
+                                        double phaseStep = 2 * Math.PI * bin * binWidth * dt;
+                                        spectrum[bin] *= scale * (1 - phaseStep * phaseStep / 5);
+                                        spectrum[sampleCount - bin] = System.Numerics.Complex.Conjugate(spectrum[bin]);
+                                    }
+                                }
+                                lower = upper;
+                            }
+
+                            if (spectrum != null)
+                                signal[i] = Audio.Pach_SP.IFFT_Real_General(spectrum, 0);
+                        }
+                        return;
+                    }
+
                     Random R = new Random((int)System.DateTime.Now.Ticks);
                     double[] noise = new double[(int)Math.Ceiling(tmax / dt)];
                     double[][] rms_p = new double[SWL.Count][];
@@ -1898,7 +2137,7 @@ namespace Pachyderm_Acoustic
 
                     double f2pi = f * 2 * Math.PI;
 
-                    for (int i = 0; i < Loc.Count; i++)
+                    for (int i = 0; i < Math.Min(Loc.Count, SWL.Count); i++)
                     {
                         R = new Random((int)System.DateTime.Now.Ticks);
                         signal[i] = new double[(int)Math.Ceiling(tmax / dt)];
@@ -2027,24 +2266,20 @@ namespace Pachyderm_Acoustic
                 public void Drive(int t)
                 {
                     t += delayshortcut;
+                    if (calibrateFreefieldPower)
+                        foreach (Acoustic_Compact_FDTD.Node node in exteriorNodes) node.Pn = 0;
                     for (int i = 0; i < SrcNode.Count; i++)
                     {
-                        if (t < signal[0].Length + delays[i])
+                        int sample = t - delays[i];
+                        if (calibrateFreefieldPower)
                         {
-                            if (t < delays[i])
-                            {
-                                SrcNode[i].Pn = 0;
-                            }
-                            else if (t < signal[0].Length + delays[i])
-                            {
-                                SrcNode[i].Pn = signal[0][t - delays[i]];
-                            }
-                            else
-                            {
-                                SrcNode[i].Pn = 0;
-                            }
+                            // A monopole adds to the wave update and retains pressure arriving from the model.
+                            double[] waveform = signal[sourceIndices[i]];
+                            if (waveform != null && sample >= 0 && sample < waveform.Length)
+                                SrcNode[i].Pn += waveform[sample] * nodeGains[i];
                         }
-                        else SrcNode[i].Pn = 0;
+                        else
+                            SrcNode[i].Pn = sample >= 0 && sample < signal[0].Length ? signal[0][sample] : 0;
                     }
                 }
 
