@@ -84,7 +84,7 @@ namespace Pachyderm_Acoustic
                         //1. Date & Time
                         sw.Write(System.DateTime.Now.ToString());
                         //2. Library Version... if less than 1.1, assume only 1 source.
-                        sw.Write("2.7.0.0");
+                        sw.Write("2.7.1.0");
                         //3. Cut off Time (seconds) and SampleRate
                         sw.Write((double)Receiver[0].CO_Time);
                         sw.Write(Receiver[0].SampleRate);
@@ -313,7 +313,7 @@ namespace Pachyderm_Acoustic
                         sw.Write((UInt32)Rec_Ct);
                         //4.5 Announce the Version
                         sw.Write("Version");
-                        sw.Write("2.7.0.0");
+                        sw.Write("2.7.1.0");
                         sw.Write(Rec_List[0].Third_Oct);
                         //5. Announce that the following data pertains to the form of the analysis mesh. (string)
                         sw.Write("Mesh Information");

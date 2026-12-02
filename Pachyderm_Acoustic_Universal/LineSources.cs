@@ -481,6 +481,52 @@ namespace Pachyderm_Acoustic
                 }
             }
 
+            /// <summary>Heading-relative coastdown trial pattern. Its mean linear gain over a sphere is one.</summary>
+            public sealed class Coastdown : Directionality
+            {
+                public const string MetadataKey = "Motorsport_Directivity";
+                public const string Preset = "CoastdownTrial_v1";
+                private static readonly double Bias = (Math.Pow(10, 3.0 / 10) - 1) / (Math.Pow(10, 3.0 / 10) + 1);
+                private static readonly Topology sphere = Utilities.Geometry.GeoSphere(0).Model[0];
+                private readonly Vector[] headings;
+
+                public Coastdown(Vector[] headings) { this.headings = headings; }
+
+                internal static double HeadingCosine(Vector heading, Vector direction)
+                {
+                    double length = heading.Length() * direction.Length();
+                    return length > 0 ? Math.Max(-1, Math.Min(1, Hare.Geometry.Hare_math.Dot(heading, direction) / length)) : 0;
+                }
+
+                internal static double Gain(int band, int bandCount, double cosine)
+                {
+                    // Apply each octave bias to all three constituent bands when running in thirds.
+                    int octave = bandCount == 24 ? band / 3 : band;
+                    return octave == 1 ? 1 + Bias * cosine : octave == 2 ? 1 - Bias * cosine : 1;
+                }
+
+                public override BroadRay Directions(int thread, ref Random random, ref Point[] samples, ref double[] domainPower, ref int sourceId)
+                {
+                    int i = random.Next(samples.Length);
+                    Point position = samples[i];
+                    Point point = sphere.Polys[random.Next(sphere.Polygon_Count)].GetRandomPoint(random.NextDouble(), random.NextDouble(), 0);
+                    Vector direction = new Vector(point.x, point.y, point.z);
+                    direction.Normalize();
+                    var power = DirPower(direction, ref samples, i, ref domainPower);
+                    return BroadRayPool.Instance.new_BroadRay(position.x, position.y, position.z, direction.dx,
+                        direction.dy, direction.dz, random.Next(), thread, power, 0, sourceId);
+                }
+
+                public override double[] DirPower(Vector direction, ref Point[] samples, int i, ref double[] domainPower)
+                {
+                    double cosine = HeadingCosine(headings[i], direction);
+                    var power = new double[domainPower.Length];
+                    for (int band = 0; band < power.Length; band++)
+                        power[band] = domainPower[band] * Gain(band, power.Length, cosine);
+                    return power;
+                }
+            }
+
             public double ElementsPerMeter
             {
                 get
