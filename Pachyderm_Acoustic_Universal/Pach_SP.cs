@@ -18,12 +18,15 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Numerics;
 using FFTWSharp;
 using System.Linq;
 using MathNet.Numerics.Statistics;
 using System.ComponentModel.Design.Serialization;
 using Pachyderm_Acoustic.Utilities;
+using Pachyderm_Acoustic.Environment;
 using Pachyderm_Acoustic.Pach_Graphics;
 using System.Drawing.Printing;
 using System.Threading.Tasks;
@@ -2556,6 +2559,163 @@ namespace Pachyderm_Acoustic
             public bool Flat { get; set; }
             public bool Auto { get; set; }
             public Pachyderm_Acoustic.Audio.SystemResponseCompensation.SystemCompensationSettings Compensation { get; set; }
+        }
+    }
+
+    /// <summary>Shared source phase references, prepared before tracing coherent speaker paths.</summary>
+    public sealed class Coherent_Source_Waveforms : IDisposable
+    {
+        private const int Length = 16384;
+        private const int SampleRate = 44100;
+        private readonly double[][] spectra;
+        private readonly long[] offsets;
+        private readonly Audio.Pach_SP.DSP_System phaseSystem;
+        private FileStream file;
+        private MemoryMappedFile mapping;
+        private MemoryMappedViewAccessor view;
+        public int BandCount { get; private set; }
+        internal double TimeOriginSeconds { get { return phaseSystem is Audio.Pach_SP.Linear_Phase_System ? Length * .5 / SampleRate : 0; } }
+
+        public Coherent_Source_Waveforms(SourceCluster source, bool thirdOctave)
+            : this(source.Sources.Select(s => s.IsSpeaker ? Utilities.AcousticalMath.ConvertBandEnergy(s.SoundPower, thirdOctave).Select(Math.Sqrt).ToArray() : null).ToArray(), Audio.Pach_SP.Filter)
+        { }
+
+        private Coherent_Source_Waveforms(double[][] spectra, Audio.Pach_SP.DSP_System phaseSystem)
+        {
+            this.spectra = spectra;
+            this.phaseSystem = phaseSystem;
+            BandCount = spectra.First(s => s != null).Length;
+            offsets = new long[spectra.Length];
+            long capacity = 0;
+            var references = new System.Collections.Generic.Dictionary<string, long>();
+            for (int source = 0; source < spectra.Length; source++)
+            {
+                if (spectra[source] == null) continue;
+                string key = string.Join(",", Normalized_Spectrum(spectra[source]).Select(p => p.ToString("R", System.Globalization.CultureInfo.InvariantCulture)));
+                if (!references.TryGetValue(key, out offsets[source]))
+                {
+                    offsets[source] = capacity;
+                    references.Add(key, capacity);
+                    capacity += (long)BandCount * Length * sizeof(double);
+                }
+            }
+            try
+            {
+                string path = Path.Combine(Path.GetTempPath(), "Pachyderm-source-" + Guid.NewGuid().ToString("N") + ".tmp");
+                file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete, 4096, FileOptions.DeleteOnClose);
+                file.SetLength(capacity);
+                mapping = MemoryMappedFile.CreateFromFile(file, null, capacity, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, true);
+                view = mapping.CreateViewAccessor(0, capacity, MemoryMappedFileAccess.ReadWrite);
+                var prepared = new System.Collections.Generic.HashSet<long>();
+                for (int source = 0; source < spectra.Length; source++)
+                {
+                    if (spectra[source] == null || !prepared.Add(offsets[source])) continue;
+                    double[] response = Source_Reference(source, 0);
+                    for (int band = 0; band < BandCount; band++)
+                    {
+                        double[] kernel = Band_Kernel(response, band, 0);
+                        view.WriteArray(offsets[source] + (long)band * Length * sizeof(double), kernel, 0, Length);
+                    }
+                }
+            }
+            catch { Dispose(); throw; }
+        }
+
+        /// <summary>Apply received amplitudes and source/path delay to the fixed source phase.</summary>
+        internal double[] Response(int source, double[] pressure, int band, double[] delays, double fraction, int sampleRate, int thread)
+        {
+            if (source < 0 || source >= spectra.Length || spectra[source] == null) throw new ArgumentOutOfRangeException(nameof(source));
+            if (pressure.Length != BandCount) throw new ArgumentException("Source and path band counts must match.", nameof(pressure));
+            double[] result = new double[1];
+            double[] reference = null;
+            int first = band < BandCount ? band : 0, last = band < BandCount ? band + 1 : BandCount;
+            for (int b = first; b < last; b++)
+            {
+                if (pressure[b] == 0) continue;
+                double[] kernel;
+                if (view != null)
+                {
+                    kernel = new double[Length];
+                    view.ReadArray(offsets[source] + (long)b * Length * sizeof(double), kernel, 0, Length);
+                }
+                else
+                {
+                    // Completed simulations retain only source descriptors; later edits can reconstruct the reference.
+                    reference ??= Source_Reference(source, thread);
+                    kernel = Band_Kernel(reference, b, thread);
+                }
+                if (sampleRate != SampleRate)
+                {
+                    kernel = Audio.Pach_SP.Resample(kernel, SampleRate, sampleRate, thread, false);
+                    Normalize_Kernel(kernel);
+                }
+                kernel = Audio.Pach_SP.Fractional_Delay(kernel, delays, fraction, sampleRate, thread);
+                if (result.Length < kernel.Length) Array.Resize(ref result, kernel.Length);
+                for (int i = 0; i < kernel.Length; i++) result[i] += kernel[i] * pressure[b];
+            }
+            return result;
+        }
+
+        private double[] Source_Reference(int source, int thread)
+        {
+            return phaseSystem.Transfer_Function(Normalized_Spectrum(spectra[source]), SampleRate, Length, thread);
+        }
+
+        private static double[] Normalized_Spectrum(double[] spectrum)
+        {
+            double maximum = spectrum.Max();
+            return spectrum.Select(p => maximum > 0 ? p / maximum : 0).ToArray();
+        }
+
+        private double[] Band_Kernel(double[] reference, int band, int thread)
+        {
+            double[] kernel = BandCount == 24
+                ? Audio.Pach_SP.FIR_Third_Bandpass(reference, band, SampleRate, thread)
+                : Audio.Pach_SP.FIR_Bandpass(reference, band, SampleRate, thread);
+            Normalize_Kernel(kernel);
+            return kernel;
+        }
+
+        private static void Normalize_Kernel(double[] kernel)
+        {
+            double norm = Math.Sqrt(kernel.Sum(p => p * p));
+            if (norm > 0) for (int i = 0; i < kernel.Length; i++) kernel[i] /= norm;
+        }
+
+        internal void Write_Data(BinaryWriter writer)
+        {
+            writer.Write(phaseSystem is Audio.Pach_SP.Linear_Phase_System);
+            writer.Write(BandCount);
+            writer.Write(spectra.Length);
+            foreach (double[] spectrum in spectra)
+            {
+                writer.Write(spectrum != null);
+                if (spectrum != null) foreach (double pressure in spectrum) writer.Write(pressure);
+            }
+        }
+
+        internal static Coherent_Source_Waveforms Read_Data(BinaryReader reader)
+        {
+            bool linear = reader.ReadBoolean();
+            int bands = reader.ReadInt32(), count = reader.ReadInt32();
+            if ((bands != 8 && bands != 24) || count < 1 || count > 100000) throw new InvalidDataException("Invalid coherent source reference dimensions.");
+            double[][] spectra = new double[count][];
+            for (int i = 0; i < count; i++)
+                if (reader.ReadBoolean())
+                {
+                    spectra[i] = new double[bands];
+                    for (int band = 0; band < bands; band++) spectra[i][band] = reader.ReadDouble();
+                    if (spectra[i].Any(p => p < 0 || double.IsNaN(p) || double.IsInfinity(p))) throw new InvalidDataException("Invalid coherent source reference spectrum.");
+                }
+            if (!spectra.Any(s => s != null)) throw new InvalidDataException("No coherent speaker references.");
+            return new Coherent_Source_Waveforms(spectra, linear ? (Audio.Pach_SP.DSP_System)new Audio.Pach_SP.Linear_Phase_System() : new Audio.Pach_SP.Minimum_Phase_System());
+        }
+
+        public void Dispose()
+        {
+            view?.Dispose(); view = null;
+            mapping?.Dispose(); mapping = null;
+            file?.Dispose(); file = null;
         }
     }
 }
