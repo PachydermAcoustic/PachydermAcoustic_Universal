@@ -86,16 +86,6 @@ namespace Pachyderm_Acoustic {
         }
         
         /// <summary>
-        ///   Looks up a localized resource of type System.Byte[].
-        /// </summary>
-        internal static byte[] libfftw3_3 {
-            get {
-                object obj = ResourceManager.GetObject("libfftw3_3", resourceCulture);
-                return ((byte[])(obj));
-            }
-        }
-        
-        /// <summary>
         ///   Looks up a localized string similar to 3/8&quot; Plywood Wall:3228221709101113
         ///Plaster - rough on lath:0202630405040302
         ///Large 1/4&quot; Plate Glass:2518060403020262
