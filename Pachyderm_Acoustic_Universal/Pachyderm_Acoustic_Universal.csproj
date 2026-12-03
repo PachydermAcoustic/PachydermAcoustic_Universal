@@ -38,16 +38,6 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<Content Include="Resources\libfftw3-3.dll">
-			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-			<Link>libfftw3-3.dll</Link>
-		</Content>
-		<Content Include="Resources\RIEC_hrir_subject_080.sofa">
-			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-			<Link>RIEC_hrir_subject_080.sofa</Link>
-		</Content>
-	</ItemGroup>
-	<ItemGroup>
 		<Reference Include="Eto" Condition="'$(UseRhinoEto)' != 'false' and Exists('..\..\..\..\..\..\..\..\Program Files\Rhino 8\System\Eto.dll')"><Private>false</Private>
 			<HintPath>..\..\..\..\..\..\..\..\Program Files\Rhino 8\System\Eto.dll</HintPath>
 		</Reference>
