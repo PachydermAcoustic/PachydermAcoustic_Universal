@@ -830,7 +830,11 @@ namespace Pachyderm_Acoustic
         public override void Combine_ThreadLocal_Results()
         {
             RecMain.Scale(_currentRay[0]);
-            if (Source is SourceCluster) RecMain.Scale(1.0 / (double)(Source as SourceCluster).Sources.Count);
+            if (Source is SourceCluster cluster)
+            {
+                int count = cluster.Sources.Any(source => source is LineSource) ? cluster.RayEmitterCount : cluster.Sources.Count;
+                RecMain.Scale(1.0 / count);
+            }
             this._ts = DateTime.Now - _st;
             _lost_percent = 100 * _lost / _eInit;
         }

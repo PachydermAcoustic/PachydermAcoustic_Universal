@@ -1139,11 +1139,12 @@ namespace Pachyderm_Acoustic
                 double[] ts = new double[PTC.Length];
                 PercentEcho = new double[PTC.Length];
 
+                int firstSample = (int)(Direct_Time * sample_freq);
                 num[0] = 0;
-                denom[0] = 0;
+                denom[0] = firstSample <= 0 ? Math.Pow(Math.Abs(PTC[0]), n) : 0;
                 ts[0] = 0;
 
-                for (int t = (int)(Direct_Time * sample_freq); t < PTC.Length; t++)
+                for (int t = Math.Max(1, firstSample); t < PTC.Length; t++)
                 {
                     time[t] = time[t - 1] + 1 / (double)sample_freq;
                     double Pn = Math.Pow(Math.Abs(PTC[t]), n);

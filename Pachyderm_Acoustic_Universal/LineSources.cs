@@ -75,7 +75,7 @@ namespace Pachyderm_Acoustic
                 // Calculate bounding box for all samples
                 CalculateBoundingBox();
 
-                double PowerMod = length / (double)Samples.Length;
+                double PowerMod = length;
                 for (int oct = 0; oct < Level[0].Length; oct++) Power[0][oct] = 1E-12 * Math.Pow(10, .1 * Level[0][oct]) * PowerMod;
                 SetBandResolution(Third_Octave);
             }
@@ -147,45 +147,14 @@ namespace Pachyderm_Acoustic
                 // Store all samples (including multi-height)
                 Samples = adjusted_samples.ToArray();
 
-                // Calculate power distribution for multi-height sources
-                int num_heights = height_power_splits.Length;
-                Power = new double[num_heights][];
-                for (int h = 0; h < num_heights; h++)
+                Power = new double[height_power_splits.Length][];
+                for (int h = 0; h < Power.Length; h++)
                 {
                     Power[h] = new double[Level[0].Length];
-                }
-
-                double PowerMod = length / (double)Samples[0].Length;
-
-                for(int h = 0; h < num_heights; h++)
-                {
-                    Power[h] = new double[Level[0].Length];
-                    for (int oct = 0; oct < Level[0].Length; oct++)
+                    for (int band = 0; band < Power[h].Length; band++)
                     {
-                        Power[h][oct] = 1E-12 * Math.Pow(10, .1 * Level[0][oct]) * PowerMod;
-                    }
-                }
-
-                // For multi-height sources, we need to adjust the power for each sample group
-                // The power is already distributed correctly by having multiple samples
-                // Each sample gets the appropriate fraction based on height_power_splits
-                if (num_heights > 1)
-                {
-                    // Adjust power based on which height group each sample belongs to
-                    var adjusted_power = new double[Samples.Length * 8];
-                    int samples_per_height = Samples.Length / num_heights;
-
-                    for (int height_idx = 0; height_idx < num_heights; height_idx++)
-                    {
-                        for (int sample_idx = 0; sample_idx < samples_per_height; sample_idx++)
-                        {
-                            int global_sample_idx = height_idx * samples_per_height + sample_idx;
-                            for (int oct = 0; oct < 8; oct++)
-                            {
-                                // Apply height-specific power split
-                                adjusted_power[global_sample_idx * 8 + oct] = Power[height_idx][oct] * height_power_splits[height_idx][oct];
-                            }
-                        }
+                        int octave = Power[h].Length == 24 ? band / 3 : band;
+                        Power[h][band] = 1E-12 * Math.Pow(10, .1 * Level[0][band]) * length * height_power_splits[h][octave];
                     }
                 }
 
@@ -362,7 +331,7 @@ namespace Pachyderm_Acoustic
 
                 // Calculate bounding box (same as original implementation)
                 CalculateBoundingBox();
-                double PowerMod = length / (double)Samples.Length;
+                double PowerMod = length;
                 for (int oct = 0; oct < Level[0].Length; oct++) Power[0][oct] = 1E-12 * Math.Pow(10, .1 * Level[0][oct]) * PowerMod;
                 SetBandResolution(Third_Octave);
             }
@@ -381,7 +350,7 @@ namespace Pachyderm_Acoustic
             //    Level = Utilities.PachTools.DecodeSourcePower(Code);
             //    Power = new double[8];
 
-            //    double PowerMod = length / (double)Samples.Length;
+            //    double PowerMod = length;
             //    for (int oct = 0; oct < 8; oct++) Power[oct] = 1E-12 * Math.Pow(10, .1 * Level[oct]) * PowerMod;
             //}
 
@@ -435,21 +404,21 @@ namespace Pachyderm_Acoustic
 
             public override BroadRay Directions(int thread, ref Random random)
             {
-                return D.Directions(thread, ref random, ref Samples[0], ref Power[0], ref S_ID);
+                int group = Samples.Length == 1 ? 0 : random.Next(Samples.Length);
+                BroadRay ray = D.Directions(thread, ref random, ref Samples[group], ref Power[group], ref S_ID);
+                if (Samples.Length > 1)
+                    for (int band = 0; band < ray.Energy.Length; band++) ray.Energy[band] *= Samples.Length;
+                return ray;
             }
 
             public double[] DirPower(Vector Direction, int sample_id)
             {
-                //int sel;
-                //ClosestPoint(pt, out sel);
-                return D.DirPower(Direction, ref Samples[0], sample_id, ref Power[0]);
+                return DirPower(Direction, 0, sample_id);
             }
 
             public double[] DirPower(Vector Direction, int group, int sample_id)
             {
-                //int sel;
-                //ClosestPoint(pt, out sel);
-                return D.DirPower(Direction, ref Samples[0], sample_id, ref Power[0]);
+                return D.DirPower(Direction, ref Samples[group], sample_id, ref Power[group]);
             }
 
             public abstract class Directionality

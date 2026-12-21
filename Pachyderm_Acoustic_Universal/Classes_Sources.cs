@@ -671,6 +671,7 @@ namespace Pachyderm_Acoustic
                 }
             }
             public bool CoherentSpeakers { get { return Sources.Any(source => source.IsSpeaker); } }
+            internal int RayEmitterCount => rayEmitters?.Length ?? Sources.Count;
             
             public bool Third_Octave = false;
             int revolution;
@@ -690,7 +691,7 @@ namespace Pachyderm_Acoustic
                     revolution += Sources[i].Revolution_Period();
                 }
                 Center /= Sources.Count;
-                if (CoherentSpeakers)
+                if (CoherentSpeakers || Sources.Any(source => source is LineSource))
                 {
                     for (int band = 0; band < BandCount; band++)
                     {
@@ -795,8 +796,7 @@ namespace Pachyderm_Acoustic
                 {
                     return rayEmitters[(System.Threading.Interlocked.Increment(ref rayct) & int.MaxValue) % rayEmitters.Length].Directions(thread, ref random);
                 }
-                rayct++;
-                return Sources[rayct % Sources.Count].Directions(thread, ref random);
+                return Sources[(System.Threading.Interlocked.Increment(ref rayct) & int.MaxValue) % Sources.Count].Directions(thread, ref random);
             }
 
             public override BroadRay Directions(int thread, ref Random random, int[] Octaves)
@@ -805,8 +805,7 @@ namespace Pachyderm_Acoustic
                 {
                     return rayEmitters[(System.Threading.Interlocked.Increment(ref rayct) & int.MaxValue) % rayEmitters.Length].Directions(thread, ref random, Octaves);
                 }
-                rayct++;
-                return Sources[rayct % Sources.Count].Directions(thread, ref random, Octaves);
+                return Sources[(System.Threading.Interlocked.Increment(ref rayct) & int.MaxValue) % Sources.Count].Directions(thread, ref random, Octaves);
             }
 
             public override void AppendPts(ref List<Point> SPT)

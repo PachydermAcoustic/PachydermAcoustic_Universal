@@ -57,6 +57,8 @@ namespace Pachyderm_Acoustic
         public int[] Oct_choice;
         public double[] Rho_C;
         public bool Screen_atten = false;
+        public bool ScreenPerimeterLookup { get; set; }
+        public bool ScreenThreeDirections { get; set; }
         public bool SPL_Only = false;
         private double trib = 1;
         System.Threading.Thread T;
@@ -360,10 +362,12 @@ namespace Pachyderm_Acoustic
 
             if (Src_in is LineSource) trib /= (Src_in as LineSource).ElementsPerMeter;
 
+            Point[] centers = (Rec_in as PachMapReceiver)?.Deterministic_Centers;
             for (int i = 0; i < Rec_in.Count; i++)
             {
-                Rho_C[i] = Room.Rho_C(Rec_in.Origin(i));
-                Receiver.Add(Rec_in.Origin(i));
+                Point center = centers == null ? Rec_in.Origin(i) : centers[i];
+                Rho_C[i] = Room.Rho_C(center);
+                Receiver.Add(center);
             }
             SWL = Src.SWL();
             if (Octaves == null || Octaves.Length == 0 || Octaves.Any(band => band < 0 || band >= BandCount))
@@ -387,7 +391,8 @@ namespace Pachyderm_Acoustic
         public override string ProgressMsg()
         {
             if (creatingFilters) return String.Format("Creating direct sound filters: receiver {0} of {1}...", filter_Receiver, Receiver.Count);
-            return String.Format("Calculating direct sound: receiver {0} of {1} ({2}% complete)...", current_Receiver, rec_count, Math.Round((double)current_Receiver/rec_count * 100,2) );
+            int completed = System.Threading.Volatile.Read(ref current_Receiver);
+            return String.Format("Calculating direct sound: receiver {0} of {1} ({2}% complete)...", completed, rec_count, Math.Round((double)completed/rec_count * 100,2) );
         }
 
         /// <summary>
@@ -400,254 +405,759 @@ namespace Pachyderm_Acoustic
             T.Start();
         }
 
+        private sealed class ScreenEdge
+        {
+            public Hare.Geometry.Edge Geometry;
+            public Vector Axis, Across, Around;
+            public double Length, OpenStart, OpenWidth;
+            public double[] Transmission;
+            public bool CanDiffract;
+
+            public bool AllowsBend(Point from, Point to, out double start, out double sweep)
+            {
+                start = sweep = 0;
+                if (Across == null) return true;
+
+                Point a = Geometry.a;
+                double fx = from.x - a.x, fy = from.y - a.y, fz = from.z - a.z;
+                double tx = to.x - a.x, ty = to.y - a.y, tz = to.z - a.z;
+                double sx = Hare_math.Dot(fx, fy, fz, Across.dx, Across.dy, Across.dz);
+                double sy = Hare_math.Dot(fx, fy, fz, Around.dx, Around.dy, Around.dz);
+                double rx = Hare_math.Dot(tx, ty, tz, Across.dx, Across.dy, Across.dz);
+                double ry = Hare_math.Dot(tx, ty, tz, Around.dx, Around.dy, Around.dz);
+                if ((sx == 0 && sy == 0) || (rx == 0 && ry == 0)) return true;
+
+                const double angleTolerance = 1E-10;
+                double circle = 2 * Math.PI;
+                double s = (Math.Atan2(sy, sx) - OpenStart + 2 * circle) % circle;
+                double r = (Math.Atan2(ry, rx) - OpenStart + 2 * circle) % circle;
+                // A ray along a wedge face is grazing. Let the visibility test resolve it.
+                if (s <= angleTolerance || r <= angleTolerance ||
+                    Math.Abs(s - OpenWidth) <= angleTolerance || Math.Abs(r - OpenWidth) <= angleTolerance ||
+                    s >= circle - angleTolerance || r >= circle - angleTolerance) return true;
+
+                if (s > OpenWidth || r > OpenWidth || Math.Abs(s - r) < Math.PI - angleTolerance) return false;
+                start = OpenStart + s;
+                sweep = r - s;
+                return true;
+            }
+        }
+
+        private sealed class ScreenPerimeter
+        {
+            public Point Origin;
+            public Vector Normal;
+            public ScreenEdge[] Edges;
+        }
+
+        private sealed class ScreenProfiles
+        {
+            public Polygon_Scene Scene;
+            public ScreenPerimeter[] Perimeters;
+            public Dictionary<int, List<ScreenEdge>> ObjectEdges;
+        }
+
+        private sealed class ScreenSearch
+        {
+            public const int MaxFaceBends = 8, MaxFaceCandidates = 128, FaceRouteStride = MaxFaceBends + 2;
+            public readonly List<(ScreenEdge Edge, Point Point, double LowerBound)> EdgePoints = new();
+            public readonly PriorityQueue<(ScreenEdge Edge, Point Point, double Start, double Sweep, bool Minimum), double> Queue = new();
+            public readonly Random RayIds = new();
+            public readonly double[] Attenuation, ThirdOctaveFrequencies;
+            public readonly ScreenProfiles Profiles;
+            public readonly ScreenPerimeter[] FacePerimeters;
+            public readonly PriorityQueue<(int Route, int Count, int Leg, ScreenEdge Edge, Point Point), double> FaceCandidates;
+            public (ScreenEdge Edge, Point Point)[] FaceRoutes;
+            public readonly List<(ScreenEdge Edge, Point Point, Vector Normal, double Along, double Offset)> DrapingEdges = new();
+            public readonly List<(ScreenEdge Edge, Point Point, double Along, double Offset)> Drape = new();
+            public readonly List<(ScreenEdge Edge, Point Point, double Along, double Offset)> ProfilePoints;
+            public readonly HashSet<IReadOnlyList<ScreenEdge>> ProfileObstacles;
+
+            public ScreenSearch(int bands, bool thirdOctave, ScreenProfiles profiles = null, ScreenPerimeter[] facePerimeters = null)
+            {
+                Attenuation = new double[bands];
+                ThirdOctaveFrequencies = thirdOctave ? AcousticalMath.ThirdOctaveCenters() : null;
+                Profiles = profiles;
+                FacePerimeters = facePerimeters;
+                if (facePerimeters != null) FaceCandidates = new();
+                if (profiles != null)
+                {
+                    ProfilePoints = new();
+                    ProfileObstacles = new();
+                }
+            }
+        }
+
+        private ScreenEdge[] PrepareScreenEdges(Polygon_Scene scene, Dictionary<Hare.Geometry.Edge, ScreenEdge> edgeLookup)
+        {
+            if (scene == null) return Array.Empty<ScreenEdge>();
+
+            Hare.Geometry.Edge[] geometry = scene.Raw_Edge;
+            const int edgesPerWorker = 2048;
+            int workers = ScreenPerimeterLookup ? Math.Min(System.Environment.ProcessorCount, 1 + geometry.Length / edgesPerWorker) : 1;
+            var groups = new List<ScreenEdge>[workers];
+
+            void Classify(int worker)
+            {
+                var edges = groups[worker] = new List<ScreenEdge>();
+                var faces = new List<double>();
+                int first = (int)((long)geometry.Length * worker / workers);
+                int end = (int)((long)geometry.Length * (worker + 1) / workers);
+                for (int i = first; i < end; i++)
+                {
+                    ScreenEdge edge = PrepareScreenEdge(scene, geometry[i], faces, false);
+                    if (edge != null) edges.Add(edge);
+                }
+            }
+
+            if (workers == 1) Classify(0);
+            else Parallel.For(0, workers, Classify);
+
+            // Merge in Hare edge order for deterministic priority-queue ties.
+            var result = new ScreenEdge[groups.Sum(group => group.Count)];
+            int offset = 0;
+            foreach (var group in groups)
+            {
+                group.CopyTo(result, offset);
+                offset += group.Count;
+                if (edgeLookup != null)
+                    foreach (ScreenEdge edge in group) edgeLookup.Add(edge.Geometry, edge);
+            }
+            return result;
+        }
+
+        private ScreenEdge PrepareScreenEdge(Polygon_Scene scene, Hare.Geometry.Edge geometry, List<double> faces, bool includeNonDiffracting)
+        {
+            Vector axis = geometry.b - geometry.a;
+            double length = axis.Length();
+            if (length == 0) return null;
+
+            axis /= length;
+            Vector across = null, around = null;
+            double[] edgeTransmission = null;
+            faces.Clear();
+            bool opaque = false, known = true;
+            for (int i = 0; i < geometry.Polys.Count; i++)
+            {
+                Hare.Geometry.Polygon polygon = geometry.Polys[i];
+                if (scene.IsTransmissive[polygon.Poly_ID])
+                {
+                    double[] transmission = scene.TransmissionSpectrum(polygon.Poly_ID, ThirdOctave);
+                    if (transmission[0] > (edgeTransmission == null ? 0 : edgeTransmission[0])) edgeTransmission = transmission;
+                    continue;
+                }
+
+                opaque = true;
+                if (!known) continue;
+                Vector tangent = geometry.Tangents[i];
+                // Hare supplies a vector toward the face centroid. Confirm the shared
+                // edge and the side of the face before using it to rule out a route.
+                if (!polygon.Points.Contains(geometry.a) || !polygon.Points.Contains(geometry.b) ||
+                    Math.Abs(tangent.Length() - 1) > 1E-10 ||
+                    polygon.Points.Any(vertex => Hare_math.Dot(vertex - geometry.a, tangent) < -1E-8))
+                {
+                    known = false;
+                    continue;
+                }
+
+                if (across == null)
+                {
+                    across = tangent;
+                    around = Hare_math.Cross(axis, tangent);
+                }
+
+                double angle = Math.Atan2(Hare_math.Dot(tangent, around), Hare_math.Dot(tangent, across));
+                faces.Add(angle < 0 ? angle + 2 * Math.PI : angle);
+            }
+
+            if (!opaque) return null;
+            double openStart = 0, openWidth = 0;
+            if (known)
+            {
+                faces.Sort();
+                for (int i = 0; i < faces.Count; i++)
+                {
+                    double end = i + 1 == faces.Count ? faces[0] + 2 * Math.PI : faces[i + 1];
+                    double width = end - faces[i];
+                    if (width <= openWidth) continue;
+                    openStart = faces[i];
+                    openWidth = width;
+                }
+            }
+            else across = null;
+
+            bool canDiffract = !(known && openWidth <= Math.PI + 1E-10);
+            if (!canDiffract && !includeNonDiffracting) return null;
+            return new ScreenEdge
+            {
+                Geometry = geometry, Axis = axis, Length = length, Across = across, Around = around,
+                Transmission = edgeTransmission, OpenStart = openStart, OpenWidth = openWidth, CanDiffract = canDiffract
+            };
+        }
+
+        private ScreenPerimeter[] PrepareScreenPerimeters(Polygon_Scene scene, Dictionary<Hare.Geometry.Edge, ScreenEdge> edgeLookup)
+        {
+            var polygons = scene.Hare_Data.Polys;
+            var perimeters = new ScreenPerimeter[polygons.Count];
+            int[] components = new int[polygons.Count];
+            Array.Fill(components, -1);
+            const double planeTolerance = 1E-8;
+            var members = new List<int>();
+            var boundary = new List<ScreenEdge>();
+            var degree = new Dictionary<int, int>();
+            var faces = new List<double>();
+
+            for (int seed = 0; seed < polygons.Count; seed++)
+            {
+                if (components[seed] >= 0 || scene.IsTransmissive[seed]) continue;
+                var face = polygons[seed];
+                Point origin = face.Points[0];
+                Vector normal = face.Normal;
+                members.Clear();
+                members.Add(seed);
+                boundary.Clear();
+                degree.Clear();
+                components[seed] = seed;
+                bool valid = Math.Abs(normal.Length() - 1) <= planeTolerance &&
+                    !face.Points.Any(point => Math.Abs(Hare_math.Dot(point - origin, normal)) > planeTolerance);
+
+                for (int i = 0; i < members.Count; i++)
+                {
+                    var member = polygons[members[i]];
+                    // Neighbors were already checked against the seed plane when added.
+                    if (member.Edges.Count != member.Points.Length) valid = false;
+
+                    foreach (Hare.Geometry.Edge geometry in member.Edges)
+                    {
+                        if (!member.Points.Contains(geometry.a) || !member.Points.Contains(geometry.b)) valid = false;
+                        int incident = 0;
+                        Vector tangent = null;
+                        for (int j = 0; j < geometry.Polys.Count; j++)
+                        {
+                            var neighbor = geometry.Polys[j];
+                            int id = neighbor.Poly_ID;
+                            if (scene.IsTransmissive[id]) continue;
+                            if (components[id] != seed)
+                            {
+                                if (Math.Abs(Hare_math.Dot(normal, neighbor.Normal)) < 1 - planeTolerance ||
+                                    neighbor.Points.Any(point => Math.Abs(Hare_math.Dot(point - origin, normal)) > planeTolerance))
+                                    continue;
+                                if (components[id] >= 0)
+                                {
+                                    valid = false;
+                                    continue;
+                                }
+                                components[id] = seed;
+                                members.Add(id);
+                            }
+
+                            incident++;
+                            if (tangent == null) tangent = geometry.Tangents[j];
+                            else if (Hare_math.Dot(tangent, geometry.Tangents[j]) > -1 + planeTolerance) valid = false;
+                        }
+
+                        if (incident == 2) continue;
+                        if (incident != 1)
+                        {
+                            valid = false;
+                            continue;
+                        }
+                        // Hare supplies the adjacency. Only a boundary edge needs classification
+                        // here if it was not kept in the scene's diffraction edge lookup.
+                        if (!edgeLookup.TryGetValue(geometry, out ScreenEdge edge))
+                        {
+                            edge = PrepareScreenEdge(scene, geometry, faces, true);
+                            if (edge?.Across != null) edgeLookup.Add(geometry, edge);
+                        }
+                        if (edge?.Across == null)
+                        {
+                            valid = false;
+                            continue;
+                        }
+                        boundary.Add(edge);
+                        degree.TryGetValue(geometry.a.index, out int a);
+                        degree[geometry.a.index] = a + 1;
+                        degree.TryGetValue(geometry.b.index, out int b);
+                        degree[geometry.b.index] = b + 1;
+                    }
+                }
+
+                // A perimeter may contain several closed loops, including openings.
+                if (!valid || boundary.Count < 3 || degree.Values.Any(count => count != 2)) continue;
+                var perimeter = new ScreenPerimeter { Origin = origin, Normal = normal, Edges = boundary.ToArray() };
+                foreach (int id in members) perimeters[id] = perimeter;
+            }
+            return perimeters;
+        }
+
+        private static ScreenProfiles PrepareScreenProfiles(Polygon_Scene scene, ScreenPerimeter[] perimeters, ScreenEdge[] edges)
+        {
+            var objectEdges = new Dictionary<int, List<ScreenEdge>>();
+            foreach (ScreenEdge edge in edges)
+            {
+                foreach (var polygon in edge.Geometry.Polys)
+                {
+                    if (scene.IsTransmissive[polygon.Poly_ID]) continue;
+                    int id = scene.ObjectID(polygon.Poly_ID);
+                    if (!objectEdges.TryGetValue(id, out var list)) objectEdges.Add(id, list = new List<ScreenEdge>());
+                    if (list.Count == 0 || list[list.Count - 1] != edge) list.Add(edge);
+                }
+            }
+            return new ScreenProfiles { Scene = scene, Perimeters = perimeters, ObjectEdges = objectEdges };
+        }
+
+        private bool TryScreenProfile(Point source, Point receiver, Vector alongAxis, Vector direction, Vector planeNormal,
+            double alongLength, int blocker, ScreenSearch search, ref Point[] path, ref double distance)
+        {
+            const double tolerance = 1E-8;
+            var points = search.ProfilePoints;
+            var drape = search.Drape;
+            var obstacles = search.ProfileObstacles;
+            points.Clear();
+            obstacles.Clear();
+            Random rnd = search.RayIds;
+
+            void AddPoint(ScreenEdge edge, Point point)
+            {
+                Vector delta = point - source;
+                double along = Hare_math.Dot(delta, alongAxis);
+                double offset = Hare_math.Dot(delta, direction);
+                if (along > tolerance && along < alongLength - tolerance && offset > tolerance)
+                    points.Add((edge, point, along, offset));
+            }
+
+            while (blocker >= 0)
+            {
+                var profiles = search.Profiles;
+                if (blocker >= profiles.Perimeters.Length) return false;
+                IReadOnlyList<ScreenEdge> edges = profiles.Perimeters[blocker]?.Edges;
+                if (edges == null)
+                {
+                    if (!profiles.ObjectEdges.TryGetValue(profiles.Scene.ObjectID(blocker), out var objectEdges)) return false;
+                    edges = objectEdges;
+                }
+                if (!obstacles.Add(edges)) return false;
+
+                int previousCount = points.Count;
+                foreach (ScreenEdge edge in edges)
+                {
+                    if (!edge.CanDiffract) continue;
+                    Point a = edge.Geometry.a, b = edge.Geometry.b;
+                    double sideA = Hare_math.Dot(a - source, planeNormal);
+                    double sideB = Hare_math.Dot(b - source, planeNormal);
+                    bool onA = Math.Abs(sideA) <= tolerance, onB = Math.Abs(sideB) <= tolerance;
+                    if (onA) AddPoint(edge, a);
+                    if (onB) AddPoint(edge, b);
+                    if (!onA && !onB && (sideA > 0) != (sideB > 0))
+                        AddPoint(edge, a + (b - a) * (sideA / (sideA - sideB)));
+                }
+                if (points.Count == previousCount) return false;
+
+                points.Sort((a, b) =>
+                {
+                    int along = a.Along.CompareTo(b.Along);
+                    return along != 0 ? along : b.Offset.CompareTo(a.Offset);
+                });
+                drape.Clear();
+                drape.Add((null, source, 0, 0));
+                foreach (var point in points) AddScreenDrapePoint(drape, point);
+                AddScreenDrapePoint(drape, (null, receiver, alongLength, 0));
+
+                double length = 0;
+                for (int i = 1; i < drape.Count; i++) length += (drape[i].Point - drape[i - 1].Point).Length();
+                if (drape.Count <= 2 || length >= distance) return false;
+
+                blocker = -1;
+                for (int i = 1; i < drape.Count; i++)
+                    if (OcclusionCheck(drape[i - 1].Point, drape[i].Point, 0, ref rnd, out blocker)) break;
+                if (blocker >= 0) continue;
+
+                for (int i = 1; i < drape.Count - 1; i++)
+                {
+                    var bend = drape[i];
+                    Point before = drape[i - 1].Point, after = drape[i + 1].Point;
+                    if (bend.Edge.AllowsBend(before, after, out double start, out double sweep) &&
+                        ScreenBendIsOpen(bend.Edge, bend.Point, start, sweep, ref rnd)) continue;
+
+                    // A plane can pass through a shared vertex. Another incident edge
+                    // at the same point may provide the opening for this bend.
+                    bool open = false;
+                    foreach (var candidate in points)
+                    {
+                        if (candidate.Edge == bend.Edge || Math.Abs(candidate.Along - bend.Along) > tolerance ||
+                            Math.Abs(candidate.Offset - bend.Offset) > tolerance) continue;
+                        if (!candidate.Edge.AllowsBend(before, after, out start, out sweep) ||
+                            !ScreenBendIsOpen(candidate.Edge, bend.Point, start, sweep, ref rnd)) continue;
+                        drape[i] = (candidate.Edge, bend.Point, bend.Along, bend.Offset);
+                        open = true;
+                        break;
+                    }
+                    if (!open) return false;
+                }
+
+                path = drape.Select(point => point.Point).ToArray();
+                distance = length;
+                return true;
+            }
+            return false;
+        }
+
+        private static void AddScreenDrapePoint(List<(ScreenEdge Edge, Point Point, double Along, double Offset)> drape,
+            (ScreenEdge Edge, Point Point, double Along, double Offset) point)
+        {
+            if (drape[drape.Count - 1].Along == point.Along) return;
+            while (drape.Count > 1)
+            {
+                var previous = drape[drape.Count - 2];
+                var last = drape[drape.Count - 1];
+                if ((last.Offset - previous.Offset) * (point.Along - last.Along) >
+                    (point.Offset - last.Offset) * (last.Along - previous.Along)) break;
+                drape.RemoveAt(drape.Count - 1);
+            }
+            drape.Add(point);
+        }
+
+        private double[] ScreenDrapeTransmission<T>(IReadOnlyList<T> route, Func<T, ScreenEdge> getEdge)
+        {
+            double[] transmission = Enumerable.Repeat(1.0, BandCount).ToArray();
+            for (int k = 1; k < route.Count - 1; k++)
+            {
+                double[] edgeTransmission = getEdge(route[k]).Transmission;
+                if (edgeTransmission != null)
+                    for (int oct = 0; oct < BandCount; oct++) transmission[oct] *= edgeTransmission[oct];
+            }
+            return transmission;
+        }
+
+        private bool TryScreenPerimeter(ScreenPerimeter perimeter, Point source, Point receiver, ScreenSearch search,
+            ref Point[] path, ref double distance, out double[] transmission)
+        {
+            const int maxCandidates = ScreenSearch.MaxFaceCandidates, stride = ScreenSearch.FaceRouteStride;
+            const double tolerance = 1E-8;
+            double unresolved = double.PositiveInfinity;
+            var queue = search.FaceCandidates;
+            // Each dequeued candidate can create one route. Keep the parent rows available
+            // until the search ends, since other queued candidates can still use them.
+            var routes = search.FaceRoutes ??= new (ScreenEdge Edge, Point Point)[(maxCandidates + 1) * stride];
+            int nextRoute = stride;
+            Random rnd = search.RayIds;
+            transmission = null;
+
+            void Expand(ScreenPerimeter screen, int route, int count, int leg, double length)
+            {
+                if (screen == null || count - 2 >= ScreenSearch.MaxFaceBends)
+                {
+                    unresolved = Math.Min(unresolved, length);
+                    return;
+                }
+
+                Point from = routes[route + leg - 1].Point, to = routes[route + leg].Point;
+                double fromSide = Hare_math.Dot(from - screen.Origin, screen.Normal);
+                double toSide = Hare_math.Dot(to - screen.Origin, screen.Normal);
+                if (Math.Abs(fromSide) <= tolerance || Math.Abs(toSide) <= tolerance ||
+                    (fromSide > 0) == (toSide > 0))
+                {
+                    unresolved = Math.Min(unresolved, length);
+                    return;
+                }
+
+                double legLength = Hare_math.distance(from.x, from.y, from.z, to.x, to.y, to.z);
+                foreach (ScreenEdge edge in screen.Edges)
+                {
+                    if (!edge.CanDiffract) continue;
+                    Point point = ShortestScreenPathPoint(from, to, edge);
+                    double first = Hare_math.distance(from.x, from.y, from.z, point.x, point.y, point.z);
+                    double second = Hare_math.distance(point.x, point.y, point.z, to.x, to.y, to.z);
+                    // Inserting a bend cannot shorten the route while its existing bends are fixed.
+                    double detour = Math.Max(length, length - legLength + first + second);
+                    bool repeatsEdge = false;
+                    for (int i = 1; i < count - 1 && !repeatsEdge; i++) repeatsEdge = routes[route + i].Edge == edge;
+                    if (first <= tolerance || second <= tolerance || repeatsEdge || queue.Count >= maxCandidates)
+                    {
+                        unresolved = Math.Min(unresolved, detour);
+                        continue;
+                    }
+                    queue.Enqueue((route, count, leg, edge, point), detour);
+                }
+            }
+
+            routes[0] = (null, source);
+            routes[1] = (null, receiver);
+            try
+            {
+                Expand(perimeter, 0, 2, 1, distance);
+                for (int tries = 0; tries < maxCandidates && queue.TryDequeue(out var candidate, out double length); tries++)
+                {
+                    int route = nextRoute, count = candidate.Count + 1;
+                    nextRoute += stride;
+                    Array.Copy(routes, candidate.Route, routes, route, candidate.Leg);
+                    routes[route + candidate.Leg] = (candidate.Edge, candidate.Point);
+                    Array.Copy(routes, candidate.Route + candidate.Leg, routes, route + candidate.Leg + 1, candidate.Count - candidate.Leg);
+
+                    // The parent route already cleared the legs before this insertion.
+                    int leg = candidate.Leg;
+                    for (; leg < count; leg++)
+                    {
+                        if (!OcclusionCheck(routes[route + leg - 1].Point, routes[route + leg].Point, 0, ref rnd, out int blocker)) continue;
+                        Expand(search.FacePerimeters[blocker], route, count, leg, length);
+                        break;
+                    }
+                    if (leg < count) continue;
+
+                    bool open = true;
+                    for (int i = 1; i < count - 1 && open; i++)
+                    {
+                        var bend = routes[route + i];
+                        if (!bend.Edge.AllowsBend(routes[route + i - 1].Point, routes[route + i + 1].Point, out double start, out double sweep))
+                        {
+                            // A new detour can make an earlier bend unnecessary.
+                            unresolved = Math.Min(unresolved, length);
+                            open = false;
+                        }
+                        else open = ScreenBendIsOpen(bend.Edge, bend.Point, start, sweep, ref rnd);
+                    }
+                    if (!open) continue;
+
+                    path = new Point[count];
+                    distance = 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        path[i] = routes[route + i].Point;
+                        if (i > 0) distance += (path[i] - path[i - 1]).Length();
+                    }
+                    if (count > 3)
+                        transmission = ScreenDrapeTransmission(new ArraySegment<(ScreenEdge Edge, Point Point)>(routes, route, count), bend => bend.Edge);
+                    return unresolved >= length;
+                }
+                return false;
+            }
+            finally
+            {
+                queue.Clear();
+                Array.Clear(routes, 0, nextRoute);
+            }
+        }
+
         /// <summary>
         /// Adds Screen attenuation to this calculation (for individual point elements).
         /// </summary>
-        private double[] Process_Screen_Attenuation(Point SrcPt, int rec_id, ref Hare.Geometry.Point[] path, ref double dist)
+        private double[] Process_Screen_Attenuation(Point SrcPt, int rec_id, ScreenEdge[] edges, ScreenSearch search,
+            ref Point[] path, ref double dist, ScreenPerimeter perimeter = null, int blocker = -1)
         {
-            List<Hare.Geometry.Point[]> Paths = new List<Hare.Geometry.Point[]>();
-            List<double> d_ex = new List<double>();
-            List<double[]> D_TransMod = new List<double[]>();
-
-            List<Hare.Geometry.Point> Deygout_Paths = new List<Point>();
-            List<double> Deygout_ex = new List<double>();
-            List<Vector> Deygout_norm = new List<Vector>();
-            List<double> Deygout_t = new List<double>();
-            List<double> Deygout_z = new List<double>();
-            List<double[]> Deygout_trans = new List<double[]>();
-
-            double[] f = (ThirdOctave ? AcousticalMath.ThirdOctaveCenters() : AcousticalMath.OctaveCenters());
-            double d_length = (SrcPt - Receiver[rec_id]).Length();
-
-            object LOCKED = new object();
-            object LOCKED2 = new object();
-            
-            Vector dir = (Receiver[rec_id] - SrcPt);
-            dir.Normalize();
-
-            //No screen contribution needed if receiver is visible.
-            //if (!OcclusionCheck(Src.Origin, Receiver[rec_id], 0, ref Rnd)) return false;
-            //for (int edge = 0; edge < (Room as Polygon_Scene).Raw_Edge.Length; edge++)
-            System.Threading.Tasks.Parallel.For(0, (Room as Polygon_Scene).Raw_Edge.Length, (edge) =>
+            Point receiver = Receiver[rec_id];
+            Vector dir = receiver - SrcPt;
+            double directLength = dir.Length();
+            double[] screenAtten = search.Attenuation;
+            path = null;
+            dist = directLength;
+            if (directLength == 0 || edges.Length == 0)
             {
-                Random Rnd = new Random();
-                //Search every edge for a view of both the source and receiver.
+                Array.Clear(screenAtten, 0, screenAtten.Length);
+                return screenAtten;
+            }
 
-                //Omit edges that are not part of an opaque member
-                bool omit = true;
-                double[] trans = new double[BandCount];
-                for (int i = 0; i < (Room as Polygon_Scene).Raw_Edge[edge].Polys.Count; i++)
-                {
-                    bool istran = Room.IsTransmissive[(Room as Polygon_Scene).Raw_Edge[edge].Polys[i].Poly_ID];
-                    omit &= istran;
-                    double[] newtrans = (Room as Polygon_Scene).TransmissionSpectrum((Room as Polygon_Scene).Raw_Edge[edge].Polys[i].Poly_ID, ThirdOctave);
-                    if (istran && newtrans[0] > trans[0]) trans = newtrans;
-                }
-                if (omit) return;
-
-                Hare.Geometry.Point pt;
-                if (ClosestPtSegmentSegment(SrcPt, Receiver[rec_id], (Room as Polygon_Scene).Raw_Edge[edge], out pt))
-                {
-                    ///Cull conditions that are outside of the range of an obstruction
-                    Vector test1 = pt - SrcPt;
-                    double tl1 = test1.Length();
-                    test1 /= tl1;
-                    if (Hare_math.Dot(test1, dir) > 0)
-                    {
-                        Vector test2 = pt - Receiver[rec_id];
-                        double tl2 = test2.Length();
-                        test2 /= tl2;
-                        if (Hare_math.Dot(test2, dir) < 0)
-                        {
-                            if (!(OcclusionCheck(SrcPt, pt, 0, ref Rnd) || OcclusionCheck(pt, Receiver[rec_id], 0, ref Rnd)))
-                            {
-                                // Edge point is unoccluded. Register as a reflection.
-                                lock (LOCKED)
-                                {
-                                    D_TransMod.Add(Enumerable.Repeat(1.0, BandCount).ToArray());
-                                    d_ex.Add((SrcPt - pt).Length() + (Receiver[rec_id] - pt).Length());
-                                    Paths.Add(new Point[3] { SrcPt, pt, Receiver[rec_id] });
-                                }
-                            }
-                            else
-                            {
-                                //Deygout qualification
-                                if (Paths.Count() == 0)
-                                {
-                                    lock (LOCKED2)
-                                    {
-                                        Vector d = Hare_math.Cross(test1, test2);
-                                        d.Normalize();
-                                        Deygout_norm.Add(d);
-                                        Deygout_ex.Add(tl1 + tl2);
-                                        Deygout_Paths.Add(pt);
-                                        double t = Hare_math.Dot(dir, test1 * tl1);
-                                        Deygout_t.Add(t);
-                                        Deygout_z.Add(Math.Sqrt(tl1 * tl1 - t * t));
-                                        Deygout_trans.Add(trans);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-
-            double[] ScreenAtten = new double[BandCount];
-
-            if (Paths.Count == 0)
+            if (search.Profiles != null)
             {
-                //Check for ways to include more complex paths...
-                ///Deygout approach
-                ///Bundle paths into like normals
-                List<List<Point>> ClusterPath = new List<List<Point>>();
-                List<List<double>> ClusterEx = new List<List<double>>();
-                List<List<double>> Cluster_t = new List<List<double>>();
-                List<List<double>> Cluster_z = new List<List<double>>();
-                List<List<double[]>> Cluster_trans = new List<List<double[]>>();
-                do
+                dir /= directLength;
+                double horizontal = Math.Sqrt(dir.dx * dir.dx + dir.dy * dir.dy);
+                bool hasBearing = horizontal > 1E-8;
+                Vector alongAxis = hasBearing ? new Vector(dir.dx / horizontal, dir.dy / horizontal, 0) : dir;
+                double alongLength = hasBearing ? directLength * horizontal : directLength;
+                Vector left = hasBearing ? new Vector(-alongAxis.dy, alongAxis.dx, 0) : new Vector(0, 1, 0);
+                Vector up = Hare_math.Cross(dir, left);
+                double length = double.PositiveInfinity;
+                double[] profileTransmission = null;
+                if (hasBearing &&
+                    TryScreenProfile(SrcPt, receiver, alongAxis, up, left, alongLength, blocker, search, ref path, ref length))
+                    profileTransmission = search.Drape.Count > 3 ? ScreenDrapeTransmission(search.Drape, bend => bend.Edge) : null;
+                if (TryScreenProfile(SrcPt, receiver, alongAxis, left, up, alongLength, blocker, search, ref path, ref length))
+                    profileTransmission = search.Drape.Count > 3 ? ScreenDrapeTransmission(search.Drape, bend => bend.Edge) : null;
+                if (TryScreenProfile(SrcPt, receiver, alongAxis, left * -1, up, alongLength, blocker, search, ref path, ref length))
+                    profileTransmission = search.Drape.Count > 3 ? ScreenDrapeTransmission(search.Drape, bend => bend.Edge) : null;
+
+                if (path != null)
                 {
-                    Vector refnorm = Deygout_norm[0];
+                    dist = length;
+                    return ScreenAttenuation(length - directLength, search, profileTransmission);
+                }
+                Array.Clear(screenAtten, 0, screenAtten.Length);
+                return screenAtten;
+            }
 
-                    List<Point> selectedpath = new List<Point>();
-                    List<double> selectedex = new List<double>();
-                    List<double> selected_t = new List<double>();
-                    List<double> selected_z = new List<double>();
-                    List<double[]> selected_trans = new List<double[]>();
+            double[] transmission = null;
+            if (perimeter != null && TryScreenPerimeter(perimeter, SrcPt, receiver, search, ref path, ref dist, out transmission))
+                return ScreenAttenuation(dist - directLength, search, transmission);
 
-                    List<Point> remainpath = new List<Point>();
-                    List<double> remainex = new List<double>();
-                    List<Vector> remainnorm = new List<Vector>();
-                    List<double> remain_t = new List<double>();
-                    List<double> remain_z = new List<double>();
-                    List<double[]> remain_trans = new List<double[]>();
+            double DetourLength(Point point) =>
+                Hare_math.distance(SrcPt.x, SrcPt.y, SrcPt.z, point.x, point.y, point.z) +
+                Hare_math.distance(point.x, point.y, point.z, receiver.x, receiver.y, receiver.z);
 
-                    selectedpath.Add(Deygout_Paths[0]);
-                    selectedex.Add(Deygout_ex[0]);
-                    selected_t.Add(Deygout_t[0]);
-                    selected_z.Add(Deygout_z[0]);
-                    selected_trans.Add(Deygout_trans[0]);
-
-                    for (int i = 1; i < Deygout_Paths.Count(); i++)
-                    {
-                        double test = Hare_math.Dot(refnorm, Deygout_norm[i]);
-                        if (test > 0.8)
-                        {
-                            selectedpath.Add(Deygout_Paths[i]);
-                            selectedex.Add(Deygout_ex[i]);
-                            selected_t.Add(Deygout_t[i]);
-                            selected_z.Add(Deygout_z[i]);
-                            selected_trans.Add(Deygout_trans[i]);
-                        }
-                        else
-                        {
-                            remainpath.Add(Deygout_Paths[i]);
-                            remainex.Add(Deygout_ex[i]);
-                            remainnorm.Add(Deygout_norm[i]);
-                            remain_t.Add(Deygout_t[i]);
-                            remain_z.Add(Deygout_z[i]);
-                            remain_trans.Add(Deygout_trans[i]);
-                        }
-                    }
-                    ClusterPath.Add(selectedpath);
-                    ClusterEx.Add(selectedex);
-                    Cluster_t.Add(selected_t);
-                    Cluster_z.Add(selected_z);
-                    Cluster_trans.Add(selected_trans);
-                    Deygout_Paths = remainpath;
-                    Deygout_ex = remainex;
-                    Deygout_norm = remainnorm;
-                    Deygout_t = remain_t;
-                    Deygout_z = remain_z;
-                    Deygout_trans = remain_trans;
-                } while (Deygout_Paths.Count() > 0);
-
-                for (int i = 0; i < Cluster_t.Count; i++)
+            var edgePoints = search.EdgePoints;
+            var queue = search.Queue;
+            edgePoints.Clear();
+            queue.Clear();
+            double upperBound = path == null ? double.PositiveInfinity : dist;
+            IEnumerable<((ScreenEdge Edge, Point Point, double Start, double Sweep, bool Minimum) Element, double Priority)> Candidates()
+            {
+                foreach (ScreenEdge edge in edges)
                 {
-                    double[] ct = Cluster_t[i].ToArray();
-                    Point[] cpath = ClusterPath[i].ToArray();
-                    double[] cz = Cluster_z[i].ToArray();
-                    double[][] ctr = Cluster_trans[i].ToArray();
-                    Array.Sort(ct, cz);
-                    Array.Sort(Cluster_t[i].ToArray(), cpath);
-                    Array.Sort(Cluster_t[i].ToArray(), ctr);
+                    Point point = ShortestScreenPathPoint(SrcPt, receiver, edge);
+                    double lowerBound = DetourLength(point);
+                    if (lowerBound >= upperBound) continue;
+                    edgePoints.Add((edge, point, lowerBound));
+                    if (edge.AllowsBend(SrcPt, receiver, out double start, out double sweep))
+                        yield return ((edge, point, start, sweep, true), lowerBound);
+                }
+            }
 
-                    Queue<Point> Start = new Queue<Point>();
-                    Stack<Point> End = new Stack<Point>();
-                    //int indexMax = cz.Any() ? -1 : cz.Select((value, index) => new { Value = value, Index = index }).Aggregate((a, b) => (a.Value > b.Value) ? a : b).Index;
-                    int indexMax = Array.IndexOf(cz, cz.Min());
-                    double[] TransMod = new double[] { 1, 1, 1, 1, 1, 1, 1, 1 };
+            Random rnd = search.RayIds;
+            queue.EnqueueRange(Candidates());
+            while (queue.TryDequeue(out var candidate, out double length))
+            {
+                if (path != null && length >= dist) break;
+                Point point = candidate.Point;
+                if (ScreenPathIsClear(candidate.Edge, SrcPt, point, receiver, candidate.Start, candidate.Sweep, ref rnd))
+                {
+                    path = new Point[3] { SrcPt, point, receiver };
+                    dist = length;
+                    transmission = null;
+                    break;
+                }
 
-                    Start.Enqueue(cpath[indexMax]);
-                    double slopecompare = cz[indexMax] / ct[indexMax];
-                    if (ctr[indexMax][0] > 0) for (int oct = 0; oct < BandCount; oct++) TransMod[oct] *= ctr[indexMax][oct];
+                if (!candidate.Minimum) continue;
+                // A partial obstruction can hide the minimum while leaving the edge usable.
+                for (int i = 0; i < 2; i++)
+                {
+                    Point end = i == 0 ? candidate.Edge.Geometry.a : candidate.Edge.Geometry.b;
+                    if (Hare_math.distance(end.x, end.y, end.z, point.x, point.y, point.z) <= 1E-9) continue;
+                    Point middle = (end + point) / 2;
+                    queue.Enqueue((candidate.Edge, middle, candidate.Start, candidate.Sweep, false), DetourLength(middle));
+                    queue.Enqueue((candidate.Edge, end, candidate.Start, candidate.Sweep, false), DetourLength(end));
+                }
+            }
 
-                    //Find the upward slope of the drape...
-                    for (int id = indexMax-1; id >-1; id--)
-                    {
-                        double newslope = cz[id] / ct[id];
-                        if (newslope > slopecompare)
-                        {
-                            if (ctr[id][0] > 0) for (int oct = 0; oct < BandCount; oct++) TransMod[oct] *= ctr[id][oct];
-                            Start.Enqueue(cpath[id]);
-                            slopecompare = newslope;
-                        }
-                    }
-                    //find the downward slope of the drape...
-                    int ref_id = (int)indexMax;
-                    slopecompare = cz[indexMax] / (d_length - ct[indexMax]);
-                    for (int id = cz.Length-1; id > indexMax; id--)
-                    {
-                        double newslope = (cz[id]) / (ct[id] - ct[indexMax]);
-                        if (newslope > slopecompare)
-                        {
-                            if (ctr[id][0] > 0) for (int oct = 0; oct < BandCount; oct++) TransMod[oct] *= ctr[id][oct];
-                            End.Push(cpath[id]);
-                            slopecompare = newslope;
-                            ref_id = id;
-                        }
-                    }
+            if (path == null || edgePoints.Count > 1)
+            {
+                // Any route using an edge is at least as long as its best single-bend detour.
+                // Use the clear path as an upper bound before building similarly directed drapes.
+                int minimumBends = path == null ? 1 : 2;
+                double bestLength = path == null ? double.PositiveInfinity : dist;
+                dir /= directLength;
+                var remaining = search.DrapingEdges;
+                remaining.Clear();
+                foreach (var candidate in edgePoints)
+                {
+                    if (candidate.LowerBound >= bestLength) continue;
+                    Vector offset = candidate.Point - SrcPt;
+                    double along = Hare_math.Dot(offset, dir);
+                    if (along <= 0 || along >= directLength) continue;
 
-                    List<Point> pat = new List<Point>();
-                    pat.Add(SrcPt);
-                    pat.AddRange(Start.Reverse());
-                    pat.AddRange(End.Reverse());
-                    pat.Add(Receiver[rec_id]);
-                    Paths.Add(pat.ToArray());
+                    Vector normal = Hare_math.Cross(dir, offset);
+                    double height = normal.Length();
+                    if (height == 0) continue;
+                    remaining.Add((candidate.Edge, candidate.Point, normal / height, along, height));
+                }
+
+                while (remaining.Count >= minimumBends)
+                {
+                    Vector normal = remaining[0].Normal;
+                    var cluster = remaining.Where(edge => Hare_math.Dot(normal, edge.Normal) > 0.8)
+                        .OrderBy(edge => edge.Along).ThenByDescending(edge => edge.Offset).ToList();
+                    remaining.RemoveAll(edge => Hare_math.Dot(normal, edge.Normal) > 0.8);
+
+                    // The upper convex envelope of the projected edges is the taut path
+                    // in this profile. Keep the actual 3D points for visibility and length.
+                    cluster.Add((null, receiver, null, directLength, 0));
+                    var drape = search.Drape;
+                    drape.Clear();
+                    drape.Add((null, SrcPt, 0, 0));
+                    foreach (var edge in cluster) AddScreenDrapePoint(drape, (edge.Edge, edge.Point, edge.Along, edge.Offset));
+                    if (drape.Count < minimumBends + 2) continue;
 
                     double length = 0;
-                    for(int k = 0; k < pat.Count() - 1; k++)
-                    {
-                        length += (pat[k] - pat[k + 1]).Length();
-                    }
+                    for (int k = 1; k < drape.Count; k++) length += (drape[k].Point - drape[k - 1].Point).Length();
+                    if (path != null && length >= dist) continue;
 
-                    d_ex.Add(length);
-                    D_TransMod.Add(TransMod);
+                    bool clear = true;
+                    for (int k = 1; k < drape.Count && clear; k++)
+                    {
+                        clear = !OcclusionCheck(drape[k - 1].Point, drape[k].Point, 0, ref rnd, out _);
+                        if (clear && k < drape.Count - 1)
+                        {
+                            ScreenEdge edge = drape[k].Edge;
+                            clear = edge.AllowsBend(drape[k - 1].Point, drape[k + 1].Point, out double start, out double sweep) &&
+                                ScreenBendIsOpen(edge, drape[k].Point, start, sweep, ref rnd);
+                        }
+                    }
+                    if (!clear) continue;
+
+                    path = drape.Select(edge => edge.Point).ToArray();
+                    dist = length;
+                    transmission = ScreenDrapeTransmission(drape, bend => bend.Edge);
                 }
             }
-            double d_exmin = d_ex.Min();
-            int minid = d_ex.IndexOf(d_exmin);
-            path = Paths[minid];
-            //double sigma2pi_170 = 2 * Math.PI * (d_exmin - d_length) / 170.0;
-            double Nf = Math.Sqrt(2 * Math.PI * 31.5 * 2 * (d_exmin - d_length) / C_Sound);
-            for (int oct = 0; oct < BandCount; oct++)
-            {
-                if (ThirdOctave) Nf = Math.Sqrt(2 * Math.PI * f[oct] * 2 * (d_exmin - d_length) / C_Sound);
-                else Nf *= Math.Sqrt(2);
-                //ScreenAtten[oct] = 1.0 / (sigma2pi_170 * f[oct] * 3.162278 / Math.Pow(Math.Tanh(Math.Sqrt(sigma2pi_170 * f[oct])), 2));
-                //kurze anderson Screen Attenuation
-                ScreenAtten[oct] = 1.0 / (Nf * 3.162278 / Math.Tanh(Nf)) * D_TransMod[minid][oct];
-            }
 
-            dist = d_exmin;
-            return ScreenAtten;
+            queue.Clear();
+            edgePoints.Clear();
+            search.DrapingEdges.Clear();
+            search.Drape.Clear();
+            if (path == null)
+            {
+                Array.Clear(screenAtten, 0, screenAtten.Length);
+                return screenAtten;
+            }
+            return ScreenAttenuation(dist - directLength, search, transmission);
         }
 
-        private bool OcclusionCheck(Hare.Geometry.Point Src, Hare.Geometry.Point EndPt, int Thread_Id, ref Random Rnd)
+        private double[] ScreenAttenuation(double excess, ScreenSearch search, double[] transmission)
         {
-            ///Need a check for barrier bottoms on surfaces...
+            double[] screenAtten = search.Attenuation;
+            double scale = 4 * Math.PI * Math.Max(0, excess) / C_Sound;
+            double n = Math.Sqrt(31.5 * scale);
+            double[] thirdOctaveFrequencies = search.ThirdOctaveFrequencies;
+            double grazingPower = 1 / Math.Sqrt(10);
+            for (int oct = 0; oct < BandCount; oct++)
+            {
+                n = thirdOctaveFrequencies == null ? n * Math.Sqrt(2) : Math.Sqrt(scale * thirdOctaveFrequencies[oct]);
+                // Kurze and Anderson (1971), doi:10.1016/0003-682X(71)90024-7.
+                // Convert the 20 log pressure term to linear power, including the 5 dB grazing loss.
+                double pressureRatio = n == 0 ? 1 : Math.Tanh(n) / n;
+                screenAtten[oct] = grazingPower * pressureRatio * pressureRatio;
+                if (transmission != null) screenAtten[oct] *= transmission[oct];
+            }
+            return screenAtten;
+        }
+
+        private bool ScreenPathIsClear(ScreenEdge edge, Point source, Point point, Point receiver, double start, double sweep, ref Random rnd)
+        {
+            return !OcclusionCheck(source, point, 0, ref rnd, out _) && !OcclusionCheck(point, receiver, 0, ref rnd, out _) &&
+                ScreenBendIsOpen(edge, point, start, sweep, ref rnd);
+        }
+
+        private bool ScreenBendIsOpen(ScreenEdge edge, Point point, double start, double sweep, ref Random rnd)
+        {
+            if (sweep == 0) return true;
+
+            // A face can touch the edge without sharing its Hare vertices (e.g. an
+            // unsplit floor below a screen). Check the local air sector on accepted legs.
+            const double radius = 1E-4;
+            Point previous = point + radius * (Math.Cos(start) * edge.Across + Math.Sin(start) * edge.Around);
+            for (int i = 1; i <= 3; i++)
+            {
+                double angle = start + sweep * i / 3;
+                Point next = point + radius * (Math.Cos(angle) * edge.Across + Math.Sin(angle) * edge.Around);
+                if (OcclusionCheck(previous, next, 0, ref rnd, out _)) return false;
+                previous = next;
+            }
+            return true;
+        }
+
+        private bool OcclusionCheck(Hare.Geometry.Point Src, Hare.Geometry.Point EndPt, int Thread_Id, ref Random Rnd, out int blocker)
+        {
+            blocker = -1;
             Hare.Geometry.Vector D = (Src - EndPt);
             double L = D.Length();
+            if (L == 0) return false;
             double L2 = 0;
             D.Normalize();
             Ray R = new Ray(EndPt, D, Thread_Id, Rnd.Next());
@@ -673,75 +1183,33 @@ namespace Pachyderm_Acoustic
 
             ///If the thing it hit is closer than the source, then it is occluded... IsOccluded = true
             L2 += X.t;
-            if (L2 < L) return true;
+            if (L2 < L - 1E-9 * Math.Max(1, L))
+            {
+                blocker = X.Poly_id;
+                return true;
+            }
 
             ///If we got this far, then there is nothing occluding... 
             return false;
         }
 
-        private bool ClosestPtSegmentSegment(Point Source, Point Receiver, Hare.Geometry.Edge edge, out Hare.Geometry.Point pt)
+        private static Point ShortestScreenPathPoint(Point source, Point receiver, ScreenEdge edge)
         {
-            Hare.Geometry.Vector d1 = Source - Receiver; // Direction vector of Source
-            Hare.Geometry.Vector d2 = edge.b - edge.a; // Direction vector of edge
-            Hare.Geometry.Vector r = Receiver - edge.a;
-            double a = Hare.Geometry.Hare_math.Dot(d1, d1); // Squared length of segment S1, always nonnegative
-            double e = Hare.Geometry.Hare_math.Dot(d2, d2); // Squared length of segment S2, always nonnegative
-            double f = Hare.Geometry.Hare_math.Dot(d2, r);
-            // Check if either or both segments degenerate into points
-            double s, t;
-            //Hare.Geometry.Point c1, c2;
-            if (a <= double.Epsilon && e <= double.Epsilon)
-            {
-                // Both segments degenerate into points
-                //return edge.a;
-                pt = edge.a;
-                return false;
-            }
-            double c = Hare.Geometry.Hare_math.Dot(d1, r);
-            if (e <= double.Epsilon)
-            {
-                // Second segment degenerates into a point
-                //t = 0.0f;
-                //s = Math.Min(Math.Max(-c / a, 0.0f), 1.0f); // t = 0 => s = (b*t - c) / a = -c / a
-                pt = edge.a;
-                return false;
-            }
-            else
-            {
-                // The general nondegenerate case starts here
-                double b = Hare.Geometry.Hare_math.Dot(d1, d2);
-                double denom = a * e - b * b; // Always nonnegative
-                // If segments not parallel, compute closest point on L1 to L2 and
-                // clamp to segment S1. Else pick arbitrary s (here 0)
-                if (denom != 0.0f)
-                {
-                    s = Math.Min(Math.Max((b * f - c * e) / denom, 0.0f), 1.0f);
-                }
-                else s = 0.0f;
-                // Compute point on L2 closest to S1(s) using
-                // t = Dot((P1 + D1*s) - P2,D2) / Dot(D2,D2) = (b*s + f) / e
-                t = (b * s + f) / e;
-                // If t in [0,1] done. Else clamp t, recompute s for the new value
-                // of t using s = Dot((P2 + D2*t) - P1,D1) / Dot(D1,D1)= (t*b - c) / a
-                // and clamp s to [0, 1]
-                if (t < 0.0f)
-                {
-                    //t = 0.0f;
-                    //s = Math.Min(Math.Max(-c / a, 0.0f), 1.0f);
-                    pt = edge.a;
-                    return false;
-                }
-                else if (t > 1.0f)
-                {
-                    pt = edge.b;
-                    return false;
-                    //t = 1.0f;
-                    //s = Math.Min(Math.Max((b - c) / a, 0.0f), 1.0f);
-                }
-            }
-
-            pt = new Point(edge.a.x + d2.dx * t, edge.a.y + d2.dy * t, edge.a.z + d2.dz* t);
-            return true;
+            Point a = edge.Geometry.a;
+            Vector axis = edge.Axis;
+            double sx = source.x - a.x, sy = source.y - a.y, sz = source.z - a.z;
+            double rx = receiver.x - a.x, ry = receiver.y - a.y, rz = receiver.z - a.z;
+            double us = Hare_math.Dot(sx, sy, sz, axis.dx, axis.dy, axis.dz);
+            double ur = Hare_math.Dot(rx, ry, rz, axis.dx, axis.dy, axis.dz);
+            Hare_math.Cross(sx, sy, sz, axis.dx, axis.dy, axis.dz, out double scx, out double scy, out double scz);
+            Hare_math.Cross(rx, ry, rz, axis.dx, axis.dy, axis.dz, out double rcx, out double rcy, out double rcz);
+            double rs = Math.Sqrt(scx * scx + scy * scy + scz * scz);
+            double rr = Math.Sqrt(rcx * rcx + rcy * rcy + rcz * rcz);
+            // Unfold the two perpendicular distances on opposite sides of the edge.
+            double u = rs + rr == 0 ? (us + ur) / 2 : us + (ur - us) * (rs / (rs + rr));
+            if (u <= 0) return a;
+            if (u >= edge.Length) return edge.Geometry.b;
+            return new Point(a.x + axis.dx * u, a.y + axis.dy * u, a.z + axis.dz * u);
         }
 
         /// <summary>
@@ -766,7 +1234,7 @@ namespace Pachyderm_Acoustic
         /// </summary>
         /// <param name="rec_id">Index of the receiver.</param>
         /// <param name="rnd">Random number, used to instantiate a ray.</param>
-        private void Check_Validity(int rec_id, int rnd, Point SrcOrigin, out double[] TransMod)
+        private void Check_Validity(int rec_id, int rnd, Point SrcOrigin, out double[] TransMod, out int blocker)
         {
             Vector d = Receiver[rec_id] - SrcOrigin;
             double dist = d.Length();
@@ -776,6 +1244,7 @@ namespace Pachyderm_Acoustic
             double t;
             int x3 = 0;
             Point x4;
+            blocker = -1;
             TransMod = Enumerable.Repeat(1.0, BandCount).ToArray();
             while (true)
             {
@@ -790,6 +1259,7 @@ namespace Pachyderm_Acoustic
                         R.z = x4.z;
                         continue;
                     }
+                    if (!Validity[rec_id]) blocker = x3;
                     break;
                 }
                 else
@@ -805,16 +1275,42 @@ namespace Pachyderm_Acoustic
         /// </summary>
         public void Calculate()
         {
+            System.Threading.Volatile.Write(ref current_Receiver, 0);
             if (Src is SurfaceSource)
             {
                 Surface_Calculation();
             }
             else
             {
+                Polygon_Scene screenScene = Room as Polygon_Scene;
+                var edgeLookup = Screen_atten && (ScreenPerimeterLookup || ScreenThreeDirections) && screenScene != null
+                    ? new Dictionary<Hare.Geometry.Edge, ScreenEdge>()
+                    : null;
+                ScreenEdge[] screenEdges = Screen_atten ? PrepareScreenEdges(screenScene, edgeLookup) : Array.Empty<ScreenEdge>();
+                ScreenPerimeter[] screenPerimeters = edgeLookup == null ? null : PrepareScreenPerimeters(screenScene, edgeLookup);
+                edgeLookup = null;
+                ScreenProfiles screenProfiles = ScreenThreeDirections && screenPerimeters != null
+                    ? PrepareScreenProfiles(screenScene, screenPerimeters, screenEdges)
+                    : null;
+                using var screenSearch = Screen_atten
+                    ? new System.Threading.ThreadLocal<ScreenSearch>(() => new ScreenSearch(BandCount, ThirdOctave, screenProfiles,
+                        ScreenPerimeterLookup ? screenPerimeters : null))
+                    : null;
                 // Point source or cluster source
                 List<Environment.Source> srcs = Src.Type() == "Cluster" ? (Src as SourceCluster).Sources : new List<Environment.Source> { Src };
                 bool coherent = Src is SourceCluster cluster && cluster.CoherentSpeakers;
                 SpeakerArrivals = coherent ? new List<SpeakerArrival>[Receiver.Count] : null;
+                int processors = System.Environment.ProcessorCount;
+                int receiverWorkers = Math.Min(processors, Receiver.Count);
+                bool shareWorkers = mappingReceiver && ScreenPerimeterLookup && screenEdges.Length > 0 &&
+                    processors > 1 && receiverWorkers > 0 && srcs.Any(source => source is LineSource);
+                using var spareScreenWorkers = shareWorkers
+                    ? new System.Threading.SemaphoreSlim(processors - receiverWorkers, processors)
+                    : null;
+                int workersPerReceiver = processors / Math.Max(1, Receiver.Count);
+                ParallelOptions lineScreenParallelism = !shareWorkers && mappingReceiver && screenEdges.Length > 0 && workersPerReceiver > 1
+                    ? new ParallelOptions { MaxDegreeOfParallelism = workersPerReceiver }
+                    : null;
 
                 // Initialize main storage
                 Validity = new bool[Receiver.Count];
@@ -823,7 +1319,7 @@ namespace Pachyderm_Acoustic
                 Dir_Rec_Pos = new float[Receiver.Count][,,];
                 Dir_Rec_Neg = new float[Receiver.Count][,,];
 
-                System.Threading.Tasks.Parallel.For(0, Receiver.Count, (i) =>
+                void Calculate_Receiver(int i)
                 {
                     Random i_rnd = new Random(i * 1000 + 1);
                     Rho_C[i] = Room.Rho_C(Receiver[i]);
@@ -849,7 +1345,8 @@ namespace Pachyderm_Acoustic
                             dz = Math.Max(Math.Abs(Receiver[i].z - ls.bounds.Min_PT.z), Math.Abs(Receiver[i].z - ls.bounds.Max_PT.z));
                             double d_max_box = Math.Sqrt(dx * dx + dy * dy + dz * dz);
 
-                            if (d_min_box < min_dist_all) min_dist_all = d_min_box;
+                            double min_dist = mappingReceiver ? (Receiver[i] - ls.ClosestPoint(Receiver[i], out _, out _)).Length() : d_min_box;
+                            if (min_dist < min_dist_all) min_dist_all = min_dist;
                             if (d_max_box > max_dist_all) max_dist_all = d_max_box;
                         }
                         else
@@ -884,13 +1381,14 @@ namespace Pachyderm_Acoustic
                         var s = srcs[sourceIndex];
                         if (s is LineSource ls)
                         {
-                            Line_Calculation(ls, i, i_rnd);
+                            Line_Calculation(ls, i, i_rnd, screenEdges, screenPerimeters, screenSearch, lineScreenParallelism, spareScreenWorkers);
+                            anyVisible |= Validity[i];
                         }
                         else
                         {
                             // Point Source Logic
                             double[] transmod;
-                            Check_Validity(i, i_rnd.Next(), s.Origin, out transmod);
+                            Check_Validity(i, i_rnd.Next(), s.Origin, out transmod, out int blocker);
                             anyVisible |= Validity[i];
                             bool coherentSpeaker = coherent && s.IsSpeaker;
 
@@ -905,9 +1403,11 @@ namespace Pachyderm_Acoustic
 
                             if (!Validity[i] && Screen_atten)
                             {
-                                Hare.Geometry.Point[] path = new Point[0];
+                                Point[] path = null;
                                 double dist = 0;
-                                double[] Atten = Process_Screen_Attenuation(s.Origin, i, ref path, ref dist);
+                                ScreenPerimeter perimeter = blocker < 0 ? null : screenPerimeters?[blocker];
+                                double[] Atten = Process_Screen_Attenuation(s.Origin, i, screenEdges, screenSearch.Value, ref path, ref dist, perimeter, blocker);
+                                if (path == null) continue;
                                 arrivalTime = dist / C_Sound;
 
                                 t = SPL_Only ? 0 : (int)Math.Floor((dist / C_Sound - Time_Pt[i]) * SampleFreq);
@@ -936,13 +1436,9 @@ namespace Pachyderm_Acoustic
                                     arrivalEnergy[oct] = Power[oct] * Atten[oct] * transmod[oct] * Math.Pow(10, -.1 * Room.Attenuation(0, ThirdOctave)[oct] * dist) / (4 * Math.PI * dist * dist);
                                 }
 
-                                if (path != null) Room.AttenuatePath(arrivalEnergy, path);
-
-                                if (path != null && path.Length > 1)
-                                {
-                                    Vector edgeDir = path[path.Length - 1] - path[path.Length - 2];
-                                    dir = edgeDir.Length() > 0 ? edgeDir : dir;
-                                }
+                                Room.AttenuatePath(arrivalEnergy, path);
+                                Vector edgeDir = path[path.Length - 1] - path[path.Length - 2];
+                                if (edgeDir.Length() > 0) dir = edgeDir;
                                 dir.Normalize();
                             }
                             else
@@ -986,9 +1482,33 @@ namespace Pachyderm_Acoustic
                             }
                         }
                     }
-                    if (coherent) Validity[i] = anyVisible || SpeakerArrivals[i].Any(arrival => arrival.Pressure.Any(value => value > 0));
-                    current_Receiver++;
-                });
+                    if (mappingReceiver || coherent)
+                        Validity[i] = anyVisible || (coherent && SpeakerArrivals[i].Any(arrival => arrival.Pressure.Any(value => value > 0)));
+                    System.Threading.Interlocked.Increment(ref current_Receiver);
+                }
+
+                if (spareScreenWorkers == null) Parallel.For(0, Receiver.Count, Calculate_Receiver);
+                else
+                {
+                    int nextReceiver = -1;
+                    Parallel.For(0, receiverWorkers, (_, state) =>
+                    {
+                        try
+                        {
+                            while (!state.IsExceptional)
+                            {
+                                int receiver = System.Threading.Interlocked.Increment(ref nextReceiver);
+                                if (receiver >= Receiver.Count) break;
+                                Calculate_Receiver(receiver);
+                            }
+                        }
+                        finally
+                        {
+                            // Return this worker's reserved slot when there are no more receivers to claim.
+                            spareScreenWorkers.Release();
+                        }
+                    });
+                }
             }
 
             for (int rec = 0; rec < Io.Length; rec++)
@@ -1930,12 +2450,16 @@ namespace Pachyderm_Acoustic
 
         private void Record_Line_Segment(ref List<double> t, ref List<double[]> I, ref List<Vector> d, int rec_id)
         {
-            int no_of_bands = Io[0].Length;
-            if (SPL_Only || t.Count < 5)
+            int no_of_bands = Io[rec_id].Length;
+            if (mappingReceiver || SPL_Only || t.Count < 5)
             {
                 for (int j = 0; j < t.Count; j++)
                 {
-                    int time = SPL_Only ? 0 : (int)(t[j] * SampleRate);
+                    if (I[j] == null) continue;
+                    int time = SPL_Only ? 0 : mappingReceiver
+                        ? Math.Max(0, (int)Math.Floor((t[j] - Time_Pt[rec_id]) * SampleFreq))
+                        : (int)(t[j] * SampleRate);
+                    if (mappingReceiver && time >= Io[rec_id][0].Length) continue;
                     for (int oct = 0; oct < no_of_bands; oct++)
                     {
                         if (time >= Io[rec_id][oct].Length || Io[rec_id][oct][time] == double.NaN)
@@ -2120,33 +2644,117 @@ namespace Pachyderm_Acoustic
             d.Clear();
         }
 
-        private void Line_Calculation(LineSource ls, int rec_id, Random i_rnd)
+        private bool AttenuateScreenedLineSample(Point source, int rec_id, ScreenEdge[] screenEdges, ScreenSearch search,
+            double[] air, double tributary, double[] power, ScreenPerimeter perimeter, int blocker)
+        {
+            Point[] path = null;
+            double dist = 0;
+            double[] attenuation = Process_Screen_Attenuation(source, rec_id, screenEdges, search, ref path, ref dist, perimeter, blocker);
+            if (path == null) return false;
+
+            double spread = 4 * Math.PI * dist * dist * tributary;
+            for (int oct = 0; oct < BandCount; oct++)
+            {
+                power[oct] *= attenuation[oct];
+                power[oct] *= Math.Pow(10, -.1 * air[oct] * dist) / spread;
+            }
+            Room.AttenuatePath(power, path);
+            return true;
+        }
+
+        private void Line_Calculation(LineSource ls, int rec_id, Random i_rnd, ScreenEdge[] screenEdges, ScreenPerimeter[] screenPerimeters,
+            System.Threading.ThreadLocal<ScreenSearch> search, ParallelOptions screenParallelism, System.Threading.SemaphoreSlim spareScreenWorkers)
         {
             double limit = double.PositiveInfinity;
-            double local_trib = (1.0 / (ls.ElementsPerMeter)) * SampleFreq;
-
-            int pos, h_sel;
-            Hare.Geometry.Point cp = ls.ClosestPoint(Receiver[rec_id], out h_sel, out pos);
-
-            Hare.Geometry.Point[] Samples = ls.Samples[h_sel];
             double tprev = 0;
+            int t_incline = 0;
+            if (!mappingReceiver)
+            {
+                ls.ClosestPoint(Receiver[rec_id], out int h_sel, out _);
+                double d1 = (Receiver[rec_id] - ls.Samples[h_sel][0]).Length();
+                double d2 = (Receiver[rec_id] - ls.Samples[h_sel][1]).Length();
+                t_incline = (d2 - d1) < 0 ? 1 : -1;
+            }
 
-            double d1 = (Receiver[rec_id] - ls.Samples[h_sel][0]).Length();
-            double d2 = (Receiver[rec_id] - ls.Samples[h_sel][1]).Length();
-            int t_incline = (d2 - d1) < 0 ? 1 : -1;
-
-            int estimatedCapacity = 0;
-            foreach (var hg in ls.Samples) estimatedCapacity += hg.Length;
+            bool batchSamples = spareScreenWorkers != null;
+            bool usePolygonHit = ScreenPerimeterLookup && Room is Polygon_Scene;
+            int processors = System.Environment.ProcessorCount;
+            const int samplesPerWorker = 128;
+            int estimatedCapacity = ls.Samples.Sum(samples => samples.Length);
+            if (batchSamples) estimatedCapacity = Math.Min(estimatedCapacity, samplesPerWorker);
 
             List<double> time = new List<double>(estimatedCapacity);
             List<double[]> I = new List<double[]>(estimatedCapacity);
             List<Vector> I_d = new List<Vector>(estimatedCapacity);
+            double[] air = Room.Attenuation(0, ThirdOctave);
+            List<(int Arrival, Point Source, ScreenPerimeter Perimeter, int Blocker)> pending = screenParallelism == null
+                ? null : new List<(int Arrival, Point Source, ScreenPerimeter Perimeter, int Blocker)>();
+            var batch = batchSamples ? new (double Time, double[] Power, Vector Direction, bool Valid)[estimatedCapacity] : null;
+            int[] rayIds = batchSamples ? new int[estimatedCapacity] : null;
 
             for (int height_group = 0; height_group < ls.Samples.Length; height_group++)
             {
                 Hare.Geometry.Point[] height_samples = ls.Samples[height_group];
+                // The group spectrum already contains the curve length. Each mapping sample represents one share of that power.
+                double local_trib = mappingReceiver ? height_samples.Length : SampleFreq / ls.ElementsPerMeter;
 
-                for (int j = 0; j < height_samples.Count(); j++)
+                if (batchSamples && height_samples.Length >= 4)
+                {
+                    for (int first = 0; first < height_samples.Length;)
+                    {
+                        int remainingReceivers = Math.Max(1, Receiver.Count - System.Threading.Volatile.Read(ref current_Receiver));
+                        int workers = Math.Min((processors - 1) / remainingReceivers + 1, (height_samples.Length - first) / 2);
+                        void Trace(int i)
+                        {
+                            int sample = first + i;
+                            Point source = height_samples[sample];
+                            Vector dir = Receiver[rec_id] - source;
+                            double dist = dir.Length();
+                            dir.Normalize();
+                            double[] power = Trace_Sample(source, dir, dist, local_trib, rayIds[i], ls.DirPower(dir, height_group, sample), out bool valid);
+                            batch[i] = (dist / C_Sound, power, dir, valid);
+                        }
+
+                        int extra = 0, count;
+                        try
+                        {
+                            while (extra + 1 < workers && spareScreenWorkers.Wait(0)) extra++;
+
+                            // Recheck available workers between batches and grow scratch only as needed.
+                            count = Math.Min(samplesPerWorker * (extra + 1), height_samples.Length - first);
+                            if (count > batch.Length)
+                            {
+                                Array.Resize(ref batch, count);
+                                Array.Resize(ref rayIds, count);
+                            }
+                            for (int i = 0; i < count; i++) rayIds[i] = i_rnd.Next();
+                            if (extra == 0)
+                                for (int i = 0; i < count; i++) Trace(i);
+                            else Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = extra + 1 }, Trace);
+                        }
+                        finally
+                        {
+                            if (extra > 0) spareScreenWorkers.Release(extra);
+                        }
+
+                        // Histograms are shared within this receiver. Commit in source-sample order.
+                        for (int i = 0; i < count; i++)
+                        {
+                            var sample = batch[i];
+                            if (sample.Power == null) continue;
+                            Validity[rec_id] |= sample.Valid;
+                            time.Add(sample.Time);
+                            I.Add(sample.Power);
+                            I_d.Add(sample.Direction);
+                        }
+                        if (time.Count > 0) Record_Line_Segment(ref time, ref I, ref I_d, rec_id);
+                        Array.Clear(batch, 0, count);
+                        first += count;
+                    }
+                    continue;
+                }
+
+                for (int j = 0; j < height_samples.Length; j++)
                 {
                     Vector dir = Receiver[rec_id] - height_samples[j];
                     double dist = dir.Length();
@@ -2164,7 +2772,7 @@ namespace Pachyderm_Acoustic
 
                     double[] W_temp = ls.DirPower(dir, height_group, j);
 
-                    if (tprev != 0)
+                    if (!mappingReceiver && tprev != 0)
                     {
                         if (((tdbl - tprev) > 0) != (t_incline < 0))
                         {
@@ -2177,69 +2785,39 @@ namespace Pachyderm_Acoustic
                     }
                     tprev = tdbl;
 
-                    // Occlusion Check Logic (Simplified for brevity, similar to existing)
-                    Ray D = new Ray(height_samples[j], dir, 0, i_rnd.Next());
-                    double x1 = 0, x2 = 0;
-                    List<double> t_in;
-                    List<int> code;
-                    int x3 = 0;
-                    List<Hare.Geometry.Point> x4;
-
-                    bool processed = false;
-                    while (!processed)
+                    double[] result = Trace_Sample(height_samples[j], dir, dist, local_trib, i_rnd.Next(), W_temp, out bool valid);
+                    if (result != null)
                     {
-                        if (!Room.shoot(D, out x1, out x2, out x3, out x4, out t_in, out code) || t_in[0] >= dist)
-                        {
-                            // Clear Path - Apply Attenuation
-                            for (int oct = 0; oct < BandCount; oct++) W_temp[oct] *= Math.Pow(10, -.1 * Room.Attenuation(0, ThirdOctave)[oct] * dist) / (4 * Math.PI * dist * dist * local_trib);
-
-                            Room.AttenuatePath(W_temp, height_samples[j], Receiver[rec_id]);
-                            double[] result = new double[BandCount];
-                            Array.Copy(W_temp, result, BandCount);
-
-                            I_d.Add(dir);
-                            I.Add(result);
-
-                            time.Add(tdbl);
-                            processed = true;
-                            Validity[rec_id] = true;
-                        }
-                        else if (Room.IsTransmissive[x3])
-                        {
-                            // Transmissive
-                            D.x = x4[0].x; D.y = x4[0].y; D.z = x4[0].z;
-                            for (int oct = 0; oct < BandCount; oct++) W_temp[oct] *= Room.TransmissionSpectrum(x3, ThirdOctave)[oct];
-                            // Loop continues
-                        }
-                        else
-                        {
-                            // Obstructed
-                            if (Screen_atten)
-                            {
-                                Hare.Geometry.Point[] path = new Point[0];
-                                // Process_Screen_Attenuation is thread-safe? (It instantiates new Lists, so generally yes)
-                                double[] PowerAtten = Process_Screen_Attenuation(height_samples[j], rec_id, ref path, ref dist);
-
-                                double spread = (4 * Math.PI * dist * dist * local_trib);
-                                for (int oct = 0; oct < BandCount; oct++)
-                                {
-                                    W_temp[oct] *= PowerAtten[oct];
-                                    W_temp[oct] *= Math.Pow(10, -.1 * Room.Attenuation(0, ThirdOctave)[oct] * dist) / spread;
-                                }
-
-                                if (path != null) Room.AttenuatePath(W_temp, path);
-                                double[] result = new double[BandCount];
-                                Array.Copy(W_temp, result, BandCount);
-
-                                I_d.Add(dir);
-                                I.Add(result);
-                                time.Add(tdbl);
-                                Validity[rec_id] = true;
-                            }
-                            processed = true;
-                        }
+                        Validity[rec_id] |= valid;
+                        I_d.Add(dir);
+                        I.Add(result);
+                        time.Add(tdbl);
                     }
                 } // End Sample Loop
+
+                if (pending != null && pending.Count > 0)
+                {
+                    // Each worker owns one spectrum. The receiver still accumulates
+                    // arrivals in sample order after all blocked samples are resolved.
+                    bool[] valid = new bool[pending.Count];
+                    void ApplyScreen(int index)
+                    {
+                        var sample = pending[index];
+                        valid[index] = AttenuateScreenedLineSample(sample.Source, rec_id, screenEdges, search.Value,
+                            air, local_trib, I[sample.Arrival], sample.Perimeter, sample.Blocker);
+                    }
+
+                    if (pending.Count >= 2 * screenParallelism.MaxDegreeOfParallelism)
+                        Parallel.For(0, pending.Count, screenParallelism, ApplyScreen);
+                    else for (int index = 0; index < pending.Count; index++) ApplyScreen(index);
+
+                    for (int index = 0; index < pending.Count; index++)
+                    {
+                        if (valid[index]) Validity[rec_id] = true;
+                        else I[pending[index].Arrival] = null;
+                    }
+                    pending.Clear();
+                }
 
                 if (time.Count > 0)
                 {
@@ -2249,6 +2827,78 @@ namespace Pachyderm_Acoustic
                 time.Clear();
                 I.Clear();
                 I_d.Clear();
+            }
+
+            double[] Trace_Sample(Point source, Vector dir, double dist, double tributary, int rayId, double[] power, out bool valid)
+            {
+                valid = false;
+                Ray ray = new Ray(source, dir, 0, rayId);
+                while (true)
+                {
+                    bool hit;
+                    int blocker;
+                    Point intersection;
+                    double hitTime;
+                    if (usePolygonHit)
+                    {
+                        // Polygon partitions already return the nearest intersection.
+                        // Use that ray result directly instead of allocating hit lists.
+                        hit = Room.shoot(ray, 0, out X_Event result);
+                        if (hit)
+                        {
+                            blocker = result.Poly_id;
+                            if (result is X_Event_NH multiple)
+                            {
+                                intersection = multiple.P_Points[0];
+                                hitTime = multiple.t_trav[0];
+                            }
+                            else
+                            {
+                                intersection = result.X_Point;
+                                hitTime = result.t;
+                            }
+                        }
+                        else
+                        {
+                            blocker = -1;
+                            intersection = null;
+                            hitTime = double.PositiveInfinity;
+                        }
+                    }
+                    else
+                    {
+                        hit = Room.shoot(ray, out _, out _, out blocker, out List<Point> intersections, out List<double> hitTimes, out _);
+                        intersection = hit ? intersections[0] : null;
+                        hitTime = hit ? hitTimes[0] : double.PositiveInfinity;
+                    }
+
+                    if (!hit || hitTime >= dist)
+                    {
+                        for (int oct = 0; oct < BandCount; oct++) power[oct] *= Math.Pow(10, -.1 * air[oct] * dist) / (4 * Math.PI * dist * dist * tributary);
+                        Room.AttenuatePath(power, source, Receiver[rec_id]);
+                        double[] result = new double[BandCount];
+                        Array.Copy(power, result, BandCount);
+                        valid = true;
+                        return result;
+                    }
+                    if (Room.IsTransmissive[blocker])
+                    {
+                        ray.x = intersection.x;
+                        ray.y = intersection.y;
+                        ray.z = intersection.z;
+                        for (int oct = 0; oct < BandCount; oct++) power[oct] *= Room.TransmissionSpectrum(blocker, ThirdOctave)[oct];
+                        continue;
+                    }
+                    if (!Screen_atten) return null;
+                    ScreenPerimeter perimeter = screenPerimeters?[blocker];
+                    if (pending != null) pending.Add((time.Count, source, perimeter, blocker));
+                    else
+                    {
+                        valid = AttenuateScreenedLineSample(source, rec_id, screenEdges, search.Value, air, tributary, power, perimeter, blocker);
+                        if (!valid) return null;
+                    }
+                    return (double[])power.Clone();
+                }
             }
         }
 

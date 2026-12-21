@@ -98,9 +98,10 @@ namespace Pachyderm_Acoustic
             Rec = new Hare.Geometry.Point[Receiver.Count];
             SampleCT = Receiver.SampleCT;
             SampleRate = Receiver.SampleRate;
+            Hare.Geometry.Point[] centers = (Receiver as PachMapReceiver)?.Deterministic_Centers;
             for (int i = 0; i < Receiver.Count; i++)
             {
-                Rec[i] = Receiver.Origin(i);
+                Rec[i] = centers == null ? Receiver.Origin(i) : centers[i];
             }
             Room = Rm;
             Direct_Time = new double[Receiver.Count];
