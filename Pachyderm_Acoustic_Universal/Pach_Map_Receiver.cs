@@ -50,6 +50,7 @@ namespace Pachyderm_Acoustic
         public bool Time1Pt;
         public Hare.Geometry.Point Src;
         Scene _Sc;
+        internal Point[] Deterministic_Centers { get; set; }
 
         /// <summary>
         /// Use this constructor when reading in a file.
@@ -63,16 +64,108 @@ namespace Pachyderm_Acoustic
         /// General use constructor. Use this prior to starting a mapping calculation. It works seamlessly with ray-tracing operations.
         /// </summary>
         public PachMapReceiver(Hare.Geometry.Topology Map_MeshIn, Source Src_Pt, int SampleRate_in, double Increment_in, Scene Sc, double Cutoff_time, bool Time1Pt, bool Z_displacementIn, bool DirectionalIn, bool RecOnVertex, bool Offset_Mesh)
+            : this(Map_MeshIn, Src_Pt, SampleRate_in, Increment_in, Sc, Cutoff_time, Time1Pt, Z_displacementIn, DirectionalIn, RecOnVertex, Offset_Mesh,
+                Z_displacementIn ? Increment_in * .5 : RecOnVertex ? Increment_in : 1, null, Increment_in * .5)
         {
+        }
+
+        /// <summary>
+        /// Builds a mapping bank with separate mesh spacing, receiver radius, and displacement distances in meters.
+        /// A null deterministic distance uses the ray receiver centers for direct sound and image sources.
+        /// </summary>
+        public PachMapReceiver(Hare.Geometry.Topology Map_MeshIn, Source Src_Pt, int SampleRate_in, double Increment_in, Scene Sc, double Cutoff_time, bool Time1Pt, bool Z_displacementIn, bool DirectionalIn, bool RecOnVertex, bool Offset_Mesh, double Receiver_Distance, double? Deterministic_Distance, double Receiver_Radius)
+        {
+            if (!double.IsFinite(Receiver_Radius) || Receiver_Radius <= 0)
+                throw new ArgumentOutOfRangeException(nameof(Receiver_Radius));
+
             Map_Mesh = Map_MeshIn;
             Fill_in(Src_Pt, SampleRate_in, Increment_in, Sc, Cutoff_time, Time1Pt, Z_displacementIn, DirectionalIn, RecOnVertex, Offset_Mesh);
-            Partition(Src_Pt);
+            Point[] centers = Receiver_Centers(Map_Mesh, Rec_Vertex, Z_Displacement, Receiver_Distance);
+            if (Deterministic_Distance.HasValue && Deterministic_Distance.Value != Receiver_Distance)
+                Deterministic_Centers = Receiver_Centers(Map_Mesh, Rec_Vertex, Z_Displacement, Deterministic_Distance.Value);
+
+            if (!Z_Displacement && Mesh_Offset) Offset_Map_Mesh(Map_Mesh, increment);
+            Partition(Src_Pt, centers, Receiver_Radius);
         }
 
         public override Receiver_Bank Duplicate(Source Src, Scene Room)
         {
-            
-            return new PachMapReceiver(Map_Mesh, Src, this.SampleRate, this.increment, Room, this.CutOffTime, this.Time1Pt, this.Z_Displacement, this.Directional, this.Rec_Vertex, this.Mesh_Offset );
+            PachMapReceiver copy = new PachMapReceiver { Map_Mesh = Map_Mesh, Deterministic_Centers = Deterministic_Centers };
+            copy.Fill_in(Src, SampleRate, increment, Room, CutOffTime, Time1Pt, Z_Displacement, Directional, Rec_Vertex, Mesh_Offset);
+            copy.Partition(Src, Rec_List.Select(receiver => new Point(receiver.Origin.x, receiver.Origin.y, receiver.Origin.z)).ToArray(), Rec_List[0].Radius);
+            return copy;
+        }
+
+        /// <summary>
+        /// Returns the displaced centers of the original mesh vertices or faces, in receiver order.
+        /// </summary>
+        public static Point[] Receiver_Centers(Topology mesh, bool onVertices, bool zDisplacement, double distance)
+        {
+            return Receiver_Centers(mesh, onVertices, zDisplacement, distance, null);
+        }
+
+        /// <summary>
+        /// Returns displaced centers for the requested receiver indices, in the supplied order.
+        /// A null index list uses every receiver in mesh order.
+        /// </summary>
+        public static Point[] Receiver_Centers(Topology mesh, bool onVertices, bool zDisplacement, double distance, IReadOnlyList<int> receiverIndices)
+        {
+            if (!double.IsFinite(distance) || distance < 0) throw new ArgumentOutOfRangeException(nameof(distance));
+
+            Point[] centers = new Point[receiverIndices?.Count ?? (onVertices ? mesh.Vertex_Count : mesh.Polygon_Count)];
+            Vector zOffset = new Vector(0, 0, distance);
+            for (int receiver = 0; receiver < centers.Length; receiver++)
+            {
+                int i = receiverIndices == null ? receiver : receiverIndices[receiver];
+                Point center;
+                if (onVertices)
+                {
+                    center = mesh[i];
+                }
+                else
+                {
+                    center = mesh[i, 0] + mesh[i, 1] + mesh[i, 2];
+                    if (mesh.Polys[i].VertextCT == 4) center = (center + mesh[i, 3]) / 4;
+                    else center /= 3;
+                }
+
+                Vector offset = zDisplacement || distance == 0 ? zOffset : (onVertices ? mesh.Vertex_Normals[i] : mesh.Normal(i)) * distance;
+                centers[receiver] = center + offset;
+            }
+
+            return centers;
+        }
+
+        /// <summary>Enumerates receivers connected through mesh edges.</summary>
+        public static IEnumerable<int> Receiver_Neighbors(Topology mesh, bool onVertices, int index)
+        {
+            if (onVertices)
+            {
+                var vertex = (Vertex)mesh[index];
+                foreach (var polygon in vertex.Polys)
+                    foreach (var edge in polygon.Edges)
+                    {
+                        if (edge.a.index == index && edge.b.index != index) yield return edge.b.index;
+                        else if (edge.b.index == index && edge.a.index != index) yield return edge.a.index;
+                    }
+            }
+            else
+            {
+                foreach (var edge in mesh.Polys[index].Edges)
+                    foreach (var polygon in edge.Polys)
+                        if (polygon.Poly_ID != index) yield return polygon.Poly_ID;
+            }
+        }
+
+        public static void Offset_Map_Mesh(Topology mesh, double increment)
+        {
+            for (int i = 0; i < mesh.Vertex_Count; i++)
+            {
+                Vector offset = mesh.Vertex_Normals[i] * increment;
+                mesh[i].x += offset.dx;
+                mesh[i].y += offset.dy;
+                mesh[i].z += offset.dz;
+            }
         }
 
         private void Fill_in(Source Src_Pt, int SampleRate_in, double Increment_in, Scene Sc, double Cutoff_time, bool Time_1Pt, bool Z_displacementIn, bool DirectionalIn, bool RecOnVertex, bool Offset_Mesh)
@@ -97,103 +190,30 @@ namespace Pachyderm_Acoustic
             Min = new Hare.Geometry.Point(Double.PositiveInfinity, Double.PositiveInfinity, Double.PositiveInfinity);
             Rec_List = Rec_Vertex ? new Map_Receiver[Map_Mesh.Vertex_Count] : new Map_Receiver[Map_Mesh.Polygon_Count];
         }
-        private void Partition(Source Src_Pt)//, bool ProcessMesh)
+        private void Partition(Source Src_Pt, Point[] centers, double radius)
         {
             int processorCt = System.Environment.ProcessorCount;
-
-            //if (ProcessMesh)
-            //{
-            Point p;
-            if (Z_Displacement)
+            for (int i = 0; i < centers.Length; i++)
             {
-                Hare.Geometry.Vector V = new Hare.Geometry.Vector(0, 0, increment * .5);
-                if (Rec_Vertex)
-                {
-                    for (int i = 0; i < Map_Mesh.Vertex_Count; i++)
-                    {
-                        p = new Hare.Geometry.Point(Map_Mesh[i].x, Map_Mesh[i].y, Map_Mesh[i].z) + V;
-                        Rec_List[i] = (_Sc.Foliage == null ? new Map_Receiver(increment, i, p, Src_Pt, _Sc.Sound_speed(p), _Sc.Rho(p), _Sc.Attenuation(p, Third_Oct), SampleRate, CutOffTime, no_of_boxes, Time1Pt, Directional) : new Foliage_Map_Receiver(increment, i, p, Src_Pt, _Sc.Sound_speed(p), _Sc.Rho(p), _Sc.Attenuation(p, Third_Oct), SampleRate, CutOffTime, no_of_boxes, Time1Pt, Directional));
-                    }
-                }
-                else
-                {
-                    for (int i = 0; i < Map_Mesh.Polygon_Count; i++)
-                    {
-                        Point center = new Point();
-                        center = Map_Mesh.Polygon_Vertices(i)[0] + Map_Mesh.Polygon_Vertices(i)[1] + Map_Mesh.Polygon_Vertices(i)[2];
+                Point p = centers[i];
+                Rec_List[i] = _Sc.Foliage == null
+                    ? new Map_Receiver(radius * 2, i, p, Src_Pt, _Sc.Sound_speed(p), _Sc.Rho(p), _Sc.Attenuation(p, Third_Oct), SampleRate, CutOffTime, no_of_boxes, Time1Pt, Directional)
+                    : new Foliage_Map_Receiver(radius * 2, i, p, Src_Pt, _Sc.Sound_speed(p), _Sc.Rho(p), _Sc.Attenuation(p, Third_Oct), SampleRate, CutOffTime, no_of_boxes, Time1Pt, Directional);
 
-                        if (Map_Mesh.Polygon_Vertices(i).Count() == 4)
-                        {
-                            center += Map_Mesh.Polygon_Vertices(i)[3];
-                            center /= 4;
-                        }
-                        else { center /= 3; }
-
-                        p = center + V;
-                        Rec_List[i] = (_Sc.Foliage == null ? new Map_Receiver(increment, i, p, Src_Pt, _Sc.Sound_speed(p), _Sc.Rho(p), _Sc.Attenuation(p, Third_Oct), SampleRate, CutOffTime, no_of_boxes, Time1Pt, Directional) : new Foliage_Map_Receiver(increment, i, p, Src_Pt, _Sc.Sound_speed(p), _Sc.Rho(p), _Sc.Attenuation(p, Third_Oct), SampleRate, CutOffTime, no_of_boxes, Time1Pt, Directional));
-                    }
-                }
-            }
-            else
-            {
-                if (Rec_Vertex)
-                {
-                    for (int i = 0; i < Map_Mesh.Vertex_Count; i++)
-                    {
-                        Vector V = Map_Mesh.Vertex_Normals[i] * increment;
-                        p = Map_Mesh[i] + V;
-                        Rec_List[i] = (_Sc.Foliage == null ? new Map_Receiver(increment, i, p, Src_Pt, _Sc.Sound_speed(p), _Sc.Rho(p), _Sc.Attenuation(p, Third_Oct), SampleRate, CutOffTime, no_of_boxes, Time1Pt, Directional) : new Foliage_Map_Receiver(increment, i, p, Src_Pt, _Sc.Sound_speed(p), _Sc.Rho(p), _Sc.Attenuation(p, Third_Oct), SampleRate, CutOffTime, no_of_boxes, Time1Pt, Directional));
-                    }
-                }
-                else
-                {
-                    for (int i = 0; i < Map_Mesh.Polys.Count; i++)
-                    {
-                        Point center = Map_Mesh[i, 0] + Map_Mesh[i, 1] + Map_Mesh[i, 2];
-
-                        if (Map_Mesh.Polys[i].VertextCT == 4)
-                        {
-                            center += Map_Mesh[i, 3];
-                            center /= 4;
-                        }
-                        else { center /= 3; }
-
-                        Vector V = Map_Mesh.Normal(i);
-
-                        p = center + V;
-                        Rec_List[i] = (_Sc.Foliage == null ? new Map_Receiver(increment, i, p, Src_Pt, _Sc.Sound_speed(p), _Sc.Rho(p), _Sc.Attenuation(p, Third_Oct), SampleRate, CutOffTime, no_of_boxes, Time1Pt, Directional) : new Foliage_Map_Receiver(increment, i, p, Src_Pt, _Sc.Sound_speed(p), _Sc.Rho(p), _Sc.Attenuation(p, Third_Oct), SampleRate, CutOffTime, no_of_boxes, Time1Pt, Directional));
-                    }
-                }
-
-                if (Mesh_Offset)
-                {
-
-                    for (int i = 0; i < Map_Mesh.Vertex_Count; i++)
-                    {
-                        Vector V = Map_Mesh.Vertex_Normals[i] * increment;
-                        Map_Mesh[i].x = Map_Mesh[i].x + V.dx;
-                        Map_Mesh[i].y = Map_Mesh[i].y + V.dy;
-                        Map_Mesh[i].z = Map_Mesh[i].z + V.dz;
-                    }
-                }
-            }
-
-            foreach (Spherical_Receiver R in Rec_List)
-            {
-                //Find max and min bounds of all spheres...
-                if ((R.Origin.x + (increment * .5)) > Max.x) Max.x = R.Origin.x + (increment * .5);
-                if ((R.Origin.y + (increment * .5)) > Max.y) Max.y = R.Origin.y + (increment * .5);
-                if ((R.Origin.z + (increment * .5)) > Max.z) Max.z = R.Origin.z + (increment * .5);
-                if ((R.Origin.x - (increment * .5)) < Min.x) Min.x = R.Origin.x - (increment * .5);
-                if ((R.Origin.y - (increment * .5)) < Min.y) Min.y = R.Origin.y - (increment * .5);
-                if ((R.Origin.z - (increment * .5)) < Min.z) Min.z = R.Origin.z - (increment * .5);
+                Max.x = Math.Max(Max.x, p.x + radius);
+                Max.y = Math.Max(Max.y, p.y + radius);
+                Max.z = Math.Max(Max.z, p.z + radius);
+                Min.x = Math.Min(Min.x, p.x - radius);
+                Min.y = Math.Min(Min.y, p.y - radius);
+                Min.z = Math.Min(Min.z, p.z - radius);
             }
             OBox = new AABB(Min, Max);
 
             //Divide the Min and Max into separate sub-voxels...
-            VoxelCtX = (int)Math.Ceiling((OBox.Max_PT.x - OBox.Min_PT.x) / (increment * 4));
-            VoxelCtY = (int)Math.Ceiling((OBox.Max_PT.y - OBox.Min_PT.y) / (increment * 4));
-            VoxelCtZ = (int)Math.Ceiling((OBox.Max_PT.z - OBox.Min_PT.z) / (increment * 2.5));
+            double voxelScale = Math.Max(increment, radius * 2);
+            VoxelCtX = (int)Math.Ceiling((OBox.Max_PT.x - OBox.Min_PT.x) / (voxelScale * 4));
+            VoxelCtY = (int)Math.Ceiling((OBox.Max_PT.y - OBox.Min_PT.y) / (voxelScale * 4));
+            VoxelCtZ = (int)Math.Ceiling((OBox.Max_PT.z - OBox.Min_PT.z) / (voxelScale * 2.5));
 
             Voxels = new AABB[VoxelCtX, VoxelCtY, VoxelCtZ];
             Voxel_Inv = new List<int>[VoxelCtX, VoxelCtY, VoxelCtZ];
@@ -427,12 +447,28 @@ namespace Pachyderm_Acoustic
         /// Create an integrated sound pressure level map based on the receiver positions extracted from the audience map surfaces.
         /// </summary>
         /// <param name="SPL_Bounds">The boundaries of SPL domain to be used.</param>
-        /// <param name="T_Bounds">The boundaries of time domain to be used.</param>
+        /// <param name="T_Bounds">Time boundaries in milliseconds, or null for the full stored response.</param>
         /// <param name="c">The Color Scale.</param>
         /// <param name="Octave">The octave band to plot...</param>
         /// <param name="SrcID">The IDs of the sources.</param>
         /// <erturns>On Mesh with color assignments matching the input parameters and output variables.</returns>
         public static double[] Get_SPL_Map(PachMapReceiver[] Rec_List, double[] T_Bounds, int Octave, List<int> SrcID, bool Coherent_Superposition, bool ZeroAtDirect, double[] mod = null)
+        {
+            return Get_SPL_Values(Rec_List, T_Bounds, Octave, SrcID, Coherent_Superposition, ZeroAtDirect, mod, null);
+        }
+
+        /// <summary>Returns the stored frequency bands at a map location, using normalized receiver weights on linear energy.</summary>
+        public static double[] Get_SPL_Spectrum(PachMapReceiver[] Rec_List, double[] T_Bounds, List<int> SrcID, bool Coherent_Superposition, bool ZeroAtDirect, IReadOnlyDictionary<int, double> receiverWeights)
+        {
+            return Get_SPL_Spectrum(Rec_List, T_Bounds, SrcID, Coherent_Superposition, ZeroAtDirect, receiverWeights, null);
+        }
+
+        public static double[] Get_SPL_Spectrum(PachMapReceiver[] Rec_List, double[] T_Bounds, List<int> SrcID, bool Coherent_Superposition, bool ZeroAtDirect, IReadOnlyDictionary<int, double> receiverWeights, double[] mod)
+        {
+            return Get_SPL_Values(Rec_List, T_Bounds, null, SrcID, Coherent_Superposition, ZeroAtDirect, mod, receiverWeights);
+        }
+
+        private static double[] Get_SPL_Values(PachMapReceiver[] Rec_List, double[] T_Bounds, int? Octave, List<int> SrcID, bool Coherent_Superposition, bool ZeroAtDirect, double[] mod, IReadOnlyDictionary<int, double> receiverWeights)
         {
             //T in ms.
             //Calculate SPL values...
@@ -444,121 +480,86 @@ namespace Pachyderm_Acoustic
                 mod[i] = Math.Pow(10, mod[i] / 10);
             }
 
-            double[] SPL_Values = new double[Rec_List[0].Rec_List.Length];
-            Topology MM = Rec_List[0].MapMesh();
+            bool thirdOctave = Rec_List[0].Third_Oct;
+            int bands = thirdOctave ? 24 : 8;
+            bool summed = Rec_List[0].SampleCT == 1;
+            bool fullResponse = T_Bounds == null || summed;
+            bool coherent = Coherent_Superposition && !summed;
+            int rate = coherent ? 44100 : Rec_List[0].SampleRate;
+            int T_Max = fullResponse ? int.MaxValue : (int)Math.Floor(T_Bounds.Max() * (double)rate / 1000.0);
+            int T_Min = fullResponse ? 0 : Math.Max(0, (int)Math.Floor(T_Bounds.Min() * (double)rate / 1000.0));
 
-            for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+            if (Octave.HasValue)
             {
-                double[] hist;
-
-                if (Coherent_Superposition)
+                double[] values = new double[Rec_List[0].Rec_List.Length];
+                for (int i = 0; i < values.Length; i++)
                 {
-                    hist = new double[(int)Math.Ceiling(Rec_List[0].SampleCT * 44100.0 / Rec_List[0].SampleRate)];
-                    double E_Sum = 0;
-                    int T_Max = (int)Math.Floor((T_Bounds.Max()) * 44.1);
-                    int T_Min = Math.Max(0, (int)Math.Floor(T_Bounds.Min() * 44.1));
+                    double[] pressure = Receiver_Pressure(i, out int zero);
+                    values[i] = Level(Integrated_Energy(i, Octave.Value, pressure, zero));
+                }
+                return values;
+            }
 
+            double[] spectrum = new double[bands];
+            foreach (var receiver in receiverWeights)
+            {
+                if (receiver.Value == 0) continue;
+                double[] pressure = Receiver_Pressure(receiver.Key, out int zero);
+                for (int band = 0; band < bands; band++)
+                    spectrum[band] += receiver.Value * Integrated_Energy(receiver.Key, band, pressure, zero);
+            }
+            for (int band = 0; band < bands; band++) spectrum[band] = Level(spectrum[band]);
+            return spectrum;
 
-                    int zero = 0;
-                    if (ZeroAtDirect)
+            double Level(double energy) => coherent ? 10 * Math.Log10(energy / 1E-12) : AcousticalMath.SPL_Intensity(energy);
+
+            double[] Receiver_Pressure(int i, out int zero)
+            {
+                zero = 0;
+                if (ZeroAtDirect && !fullResponse)
+                {
+                    double direct = SrcID.Min(source => ((Map_Receiver)Rec_List[source].Rec_List[i]).Direct_Time);
+                    zero = (int)Math.Floor(direct * rate);
+                }
+                return coherent ? Get_Map_Pressure(Rec_List, SrcID, i, mod, fullResponse ? null : zero, true) : null;
+            }
+
+            double Integrated_Energy(int i, int band, double[] pressure, int zero)
+            {
+                double E_Sum = 0;
+                if (coherent)
+                {
+                    double[] hist;
+                    if (band < bands)
                     {
-                        double z = double.MaxValue;
-                        foreach (int S_ID in SrcID)
-                        {
-                            double t = (Rec_List[S_ID].Rec_List[i] as Map_Receiver).Direct_Time;
-                            if (z > t) z = t;
-                        }
-                        zero = (int)Math.Floor(z * 44100);
-                    }
-
-                    foreach (int S_ID in SrcID)
-                    {
-                        double[] P;
-                        Rec_List[S_ID].GetFilter(i, out P);
-                        P = Audio.Pach_SP.Filter2Signal(P, Rec_List[S_ID].SWL, 44100, 0);
-                        int arrival = (int)Math.Floor(((Rec_List[S_ID].Rec_List[i] as Map_Receiver).Direct_Time + Rec_List[S_ID].delay_ms / 1000.0) * 44100) - zero;
-
-                        for (int j = 0; j < P.Length; j++)
-                        {
-                            int t = j + arrival;
-                            if (t >= hist.Length) break;
-
-                            if (t >= 0) hist[t] += P[j] * Math.Sqrt(mod[S_ID]);
-                        }
-                    }
-
-                    if (Octave < (Rec_List[0].Third_Oct ? 24 : 8))
-                    {
-                        hist = (Rec_List[0].Third_Oct ? Audio.Pach_SP.FIR_Third_Bandpass(hist, Octave, 44100, 0) : Audio.Pach_SP.FIR_Bandpass(hist, Octave, 44100, 0));
+                        hist = thirdOctave ? Audio.Pach_SP.FIR_Third_Bandpass(pressure, band, rate, 0) : Audio.Pach_SP.FIR_Bandpass(pressure, band, rate, 0);
                     }
                     else
                     {
-                        double[] histtemp;
-                        double[] histtotal = new double[hist.Length];
-                        for (int oct = 0; oct < (Rec_List[0].Third_Oct ? 24 : 8); oct++)
+                        hist = new double[pressure.Length];
+                        for (int oct = 0; oct < bands; oct++)
                         {
-                            histtemp = Rec_List[0].Third_Oct ? Audio.Pach_SP.FIR_Third_Bandpass(hist, oct, 44100, 0) : Audio.Pach_SP.FIR_Bandpass(hist, oct, 44100, 0);
-                            for (int j = 0; j < histtemp.Length; j++) histtotal[j] += histtemp[j];
+                            double[] histtemp = thirdOctave ? Audio.Pach_SP.FIR_Third_Bandpass(pressure, oct, rate, 0) : Audio.Pach_SP.FIR_Bandpass(pressure, oct, rate, 0);
+                            for (int j = 0; j < histtemp.Length; j++) hist[j] += histtemp[j];
                         }
-                        hist = histtotal;
                     }
 
-                    for (int t = T_Min; t < T_Max; t++)
-                    {
-                        if (t >= hist.Length) break;
-                        E_Sum += hist[t] * hist[t];
-                    }
+                    for (int t = T_Min; t < Math.Min(T_Max, hist.Length); t++) E_Sum += hist[t] * hist[t];
                     E_Sum /= Rec_List[0].Rec_List[i].Rho_C;
-
-                    SPL_Values[i] = 10 * Math.Log10(E_Sum / 1E-12);
                 }
                 else
                 {
-                    hist = new double[Rec_List[0].SampleCT];
-                    double E_Sum = 0;
-                    double[] temp;
-                    int T_Max = (int)Math.Floor(T_Bounds.Max() * Rec_List[0].SampleRate / 1000.0);
-                    int T_Min = Math.Max(0, (int)Math.Floor(T_Bounds.Min() * Rec_List[0].SampleRate / 1000.0));
-
-                    int zero = 0;
-                    if (ZeroAtDirect)
-                    {
-                        double z = double.MaxValue;
-                        foreach (int S_ID in SrcID)
-                        {
-                            double t = (Rec_List[S_ID].Rec_List[i] as Map_Receiver).Direct_Time;
-                            if (z > t) z = t;
-                        }
-                        zero = (int)(z * Rec_List[0].SampleRate);
-                    }
-
                     foreach (int S_ID in SrcID)
                     {
-                        temp = Rec_List[S_ID].GetEnergyHistogram(Octave, Rec_List[S_ID].delay_ms, i);                        int arrival = (int)((Rec_List[S_ID].Rec_List[i] as Map_Receiver).Direct_Time * Rec_List[0].SampleRate) - zero;
-                        for (int j = 0; j < temp.Length; j++)
-                        {
-                            int t = j + arrival;
-                            if (hist.Length == 1) 
-                            {
-                                hist[0] += temp[j] * mod[S_ID];
-                                continue;
-                            }
-                            if (t >= hist.Length) break;
-                            if (t >= 0) hist[t] += temp[j] * mod[S_ID];
-                        }
+                        var map = Rec_List[S_ID];
+                        double[] hist = fullResponse ? map.Rec_List[i].GetEnergyHistogram(band) : map.GetEnergyHistogram(band, map.delay_ms, i);
+                        int arrival = fullResponse ? 0 : (int)(((Map_Receiver)map.Rec_List[i]).Direct_Time * rate) - zero;
+                        for (int t = Math.Max(0, T_Min - arrival); t < Math.Min(hist.Length, T_Max - arrival); t++)
+                            E_Sum += hist[t] * mod[S_ID];
                     }
-
-                    for (int t = T_Min; t < T_Max; t++)
-                    {
-                        if (t >= hist.Length) break;
-                        E_Sum += hist[t];
-                    }
-
-                    SPL_Values[i] = AcousticalMath.SPL_Intensity(E_Sum);
                 }
+                return E_Sum;
             }
-
-            return SPL_Values;
         }
 
         public static List<List<Hare.Geometry.Point>> BuildContours(PachMapReceiver[] recList, double[] scalarValues, double[] levels)
@@ -735,7 +736,7 @@ namespace Pachyderm_Acoustic
         /// Create an integrated sound pressure level map based on the receiver positions extracted from the audience map surfaces.
         /// </summary>
         /// <param name="SPL_Bounds">The boundaries of SPL domain to be used.</param>
-        /// <param name="T_Bounds">The boundaries of time domain to be used.</param>
+        /// <param name="T_Bounds">Time boundaries in milliseconds, or null for the full stored response.</param>
         /// <param name="c">The Color Scale.</param>
         /// <param name="Octave">The octave band to plot...</param>
         /// <param name="SrcID">The IDs of the sources.</param>
@@ -761,9 +762,11 @@ namespace Pachyderm_Acoustic
 
             //T in ms.
             //Calculate SPL values...
-            int sampleRate = Coherent_Superposition ? 44100 : Rec_List[0].SampleRate;
-            int T_Max = (int)Math.Floor(T_Bounds.Max() * sampleRate / 1000.0);
-            int T_Min = Math.Max(0, (int)Math.Floor(T_Bounds.Min() * sampleRate / 1000.0));
+            bool fullResponse = T_Bounds == null;
+            bool coherent = Coherent_Superposition && (!fullResponse || Rec_List[0].SampleCT > 1);
+            int sampleRate = coherent ? 44100 : Rec_List[0].SampleRate;
+            int T_Max = fullResponse ? int.MaxValue : (int)Math.Floor(T_Bounds.Max() * sampleRate / 1000.0);
+            int T_Min = fullResponse ? 0 : Math.Max(0, (int)Math.Floor(T_Bounds.Min() * sampleRate / 1000.0));
             double[] SPL_Values = new double[Rec_List[0].Rec_List.Length];
 
             double[] AFactors = C_Weighted ? AcousticalMath.C_Weighting_Factors(Rec_List[0].Third_Oct) : new double[8] { Math.Pow(10, (-26.2 / 10)), Math.Pow(10, (-16.1 / 10)), Math.Pow(10, (-8.6 / 10)), Math.Pow(10, (-3.2 / 10)), 1, Math.Pow(10, (1.2 / 10)), Math.Pow(10, (1.0 / 10)), Math.Pow(10, (-1.1 / 10)) };
@@ -779,32 +782,14 @@ namespace Pachyderm_Acoustic
             }
             for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
             {
-                if (Coherent_Superposition)
+                if (coherent)
                 {
-                    double[] hist = new double[(int)Math.Ceiling(Rec_List[0].SampleCT * 44100.0 / Rec_List[0].SampleRate)];
+                    double[] hist = Get_Map_Pressure(Rec_List, SrcID, i, mod, fullResponse ? null : 0, fullResponse);
 
-                    foreach (int S_ID in SrcID)
-                    {
-                        double[] P;
-                        Rec_List[S_ID].GetFilter(i, out P);
-                        P = Audio.Pach_SP.Filter2Signal(P, Rec_List[S_ID].SWL, 44100, 0);
-
-                        int arrival = (int)Math.Floor(((Rec_List[S_ID].Rec_List[i] as Map_Receiver).Direct_Time + Rec_List[S_ID].delay_ms / 1000.0) * 44100);
-
-                        for (int j = 0; j < P.Length; j++)
-                        {
-                            int t = j + arrival;
-                            if (t >= hist.Length) break;
-
-                            if (t >= 0) hist[t] += P[j] * Math.Sqrt(mod[S_ID]);
-                        }
-                    }
-
-                    double[] histtemp;
                     double histtotal = 0;
                     for (int oct = 0; oct < (Rec_List[0].Third_Oct ? 24 : 8); oct++)
                     {
-                        histtemp = Rec_List[0].Third_Oct ? Audio.Pach_SP.FIR_Third_Bandpass(hist, oct, 44100, 0) : Audio.Pach_SP.FIR_Bandpass(hist, oct, 44100, 0);
+                        double[] histtemp = Rec_List[0].Third_Oct ? Audio.Pach_SP.FIR_Third_Bandpass(hist, oct, 44100, 0) : Audio.Pach_SP.FIR_Bandpass(hist, oct, 44100, 0);
                         for (int j = T_Min; j < Math.Min(T_Max, histtemp.Length); j++) histtotal += histtemp[j] * histtemp[j] * AFactors[oct] / Rec_List[0].Rec_List[i].Rho_C;
                     }
 
@@ -815,15 +800,14 @@ namespace Pachyderm_Acoustic
                     double E_Sum = 0;
                     foreach (int S_ID in SrcID)
                     {
-                        for (int oct = 0; oct < (Rec_List[0].Third_Oct ? 24 : 8); oct++)
+                        var map = Rec_List[S_ID];
+                        int arrival = fullResponse ? 0 : (int)(((Map_Receiver)map.Rec_List[i]).Direct_Time * sampleRate);
+                        for (int oct = 0; oct < AFactors.Length; oct++)
                         {
+                            double[] hist = fullResponse ? map.Rec_List[i].GetEnergyHistogram(oct) : map.GetEnergyHistogram(oct, map.delay_ms, i);
                             double E_oct_Sum = 0;
-                            double[] hist = Rec_List[S_ID].GetEnergyHistogram(oct, Rec_List[S_ID].delay_ms, i);
-                            int arrival = (int)((Rec_List[S_ID].Rec_List[i] as Map_Receiver).Direct_Time * sampleRate);
                             for (int t = Math.Max(0, T_Min - arrival); t < Math.Min(hist.Length, T_Max - arrival); t++)
-                            {
                                 E_oct_Sum += hist[t];
-                            }
                             E_Sum += E_oct_Sum * AFactors[oct] * mod[S_ID];
                         }
                     }
@@ -833,6 +817,28 @@ namespace Pachyderm_Acoustic
             }
 
             return SPL_Values;
+        }
+
+        private static double[] Get_Map_Pressure(PachMapReceiver[] Rec_List, List<int> SrcID, int receiver, double[] mod, int? zero, bool includeTail)
+        {
+            const int sampleRate = 44100;
+            int start = zero ?? (int)Math.Floor(SrcID.Min(source =>
+                ((Map_Receiver)Rec_List[source].Rec_List[receiver]).Direct_Time + Rec_List[source].delay_ms / 1000.0) * sampleRate);
+            var hist = new double[(int)Math.Ceiling(Rec_List[0].SampleCT * (double)sampleRate / Rec_List[0].SampleRate)];
+            foreach (int S_ID in SrcID)
+            {
+                var map = Rec_List[S_ID];
+                map.GetFilter(receiver, out double[] pressure);
+                pressure = Audio.Pach_SP.Filter2Signal(pressure, map.SWL, sampleRate, 0);
+                int arrival = (int)Math.Floor((((Map_Receiver)map.Rec_List[receiver]).Direct_Time + map.delay_ms / 1000.0) * sampleRate) - start;
+                if (includeTail && arrival + pressure.Length > hist.Length)
+                    Array.Resize(ref hist, arrival + pressure.Length);
+
+                double gain = Math.Sqrt(mod[S_ID]);
+                for (int t = Math.Max(0, -arrival); t < Math.Min(pressure.Length, hist.Length - arrival); t++)
+                    hist[t + arrival] += pressure[t] * gain;
+            }
+            return hist;
         }
 
         /// <summary>
@@ -848,14 +854,20 @@ namespace Pachyderm_Acoustic
         /// <returns>On Mesh with color assignments matching the input parameters and output variables.</returns>
         public static Vector[] Get_Directional_Map(PachMapReceiver[] Rec_List, double[] T_Bounds, int Octave, List<int> SrcID)
         {
+            return Get_Directional_Map(Rec_List, T_Bounds, Octave, SrcID, null);
+        }
+
+        public static Vector[] Get_Directional_Map(PachMapReceiver[] Rec_List, double[] T_Bounds, int Octave, List<int> SrcID, IReadOnlyList<int> receiverIndices)
+        {
             //T in ms.
             //Calculate SPL values...
             int T_Max = (int)Math.Floor(T_Bounds.Max() * Rec_List[0].SampleRate / 1000.0);
             int T_Min = Math.Max(0, (int)Math.Floor(T_Bounds.Min() * Rec_List[0].SampleRate / 1000.0));
-            Vector[] dir = new Vector[Rec_List[0].Rec_List.Length];
+            Vector[] dir = new Vector[receiverIndices?.Count ?? Rec_List[0].Rec_List.Length];
 
-            for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+            for (int r = 0; r < dir.Length; r++)
             {
+                int i = receiverIndices == null ? r : receiverIndices[r];
                 Vector V = new Vector();
                 foreach (int S_ID in SrcID)
                 {
@@ -867,7 +879,7 @@ namespace Pachyderm_Acoustic
                     }
                 }
                 if (V.Length() > 0) V.Normalize();
-                dir[i] = V;
+                dir[r] = V;
             }
 
             return dir;
@@ -898,18 +910,67 @@ namespace Pachyderm_Acoustic
             return Mesh_Colors;
         }
 
+        /// <summary>Repairs the plotted values in place before assigning colors.</summary>
+        public static Eto.Drawing.Color[] SetColors(PachMapReceiver map, double[] Values, double[] Bounds, Pach_Graphics.Colorscale c)
+        {
+            map.Repair_Map_Values(Values);
+            return SetColors(Values, Bounds, c);
+        }
+
+        /// <summary>Interpolates isolated invalid map values and sets adjacent invalid values to zero.</summary>
+        public void Repair_Map_Values(double[] Values)
+        {
+            int first = Array.FindIndex(Values, value => !double.IsFinite(value));
+            if (first < 0) return;
+
+            var repairs = new List<(int index, double value)>();
+            var neighbors = new HashSet<int>();
+            bool hasTopology = Map_Mesh != null && Values.Length == (Rec_Vertex ? Map_Mesh.Vertex_Count : Map_Mesh.Polygon_Count);
+            for (int i = first; i < Values.Length; i++)
+            {
+                if (double.IsFinite(Values[i])) continue;
+
+                neighbors.Clear();
+                if (hasTopology)
+                {
+                    foreach (int neighbor in Receiver_Neighbors(Map_Mesh, Rec_Vertex, i))
+                    {
+                        if (!double.IsFinite(Values[neighbor]))
+                        {
+                            neighbors.Clear();
+                            break;
+                        }
+                        neighbors.Add(neighbor);
+                    }
+                }
+
+                double value = 0;
+                foreach (int neighbor in neighbors) value += Values[neighbor] / neighbors.Count;
+                repairs.Add((i, value));
+            }
+
+            // Evaluate every neighborhood against the original values.
+            foreach (var repair in repairs) Values[repair.index] = repair.value;
+        }
+
         public static double[] Get_EchoCritPercent_Map(PachMapReceiver[] Rec_List, int Octave, List<int> SrcID)
+        {
+            return Get_EchoCritPercent_Map(Rec_List, Octave, SrcID, null);
+        }
+
+        public static double[] Get_EchoCritPercent_Map(PachMapReceiver[] Rec_List, int Octave, List<int> SrcID, IReadOnlyList<int> receiverIndices)
         {
             if (Rec_List.Length != 1) return null;
             //T in ms.
             //Calculate C values...
-            double[] E_Values = new double[Rec_List[0].Rec_List.Length];
+            double[] E_Values = new double[receiverIndices?.Count ?? Rec_List[0].Rec_List.Length];
 
             bool Echo10, Echo50;
             double[] EKG, PercEcho;
 
-            for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+            for (int r = 0; r < E_Values.Length; r++)
             {
+                int i = receiverIndices == null ? r : receiverIndices[r];
                 double[] hist = null;
                 //double E_Sum = 0;
 
@@ -928,6 +989,7 @@ namespace Pachyderm_Acoustic
                 foreach (int S_ID in SrcID)
                 {
                     double[] P;
+                    if (receiverIndices != null && !Rec_List[S_ID].HasFilter(i)) Rec_List[S_ID].Rec_List[i].Create_Filter();
                     Rec_List[S_ID].GetFilter(i, out P);
                     P = Audio.Pach_SP.Filter2Signal(P, Rec_List[S_ID].SWL, 44100, 0);
 
@@ -945,7 +1007,7 @@ namespace Pachyderm_Acoustic
                 if (Octave < (Rec_List[0].Third_Oct ? 24 : 8)) hist = (Rec_List[0].Third_Oct ? Audio.Pach_SP.FIR_Third_Bandpass(hist, Octave, 44100, 0) : Audio.Pach_SP.FIR_Bandpass(hist, Octave, 44100, 0));
 
                 AcousticalMath.EchoCriterion(hist, 44100, (Rec_List[0].Rec_List[i] as Map_Receiver).Direct_Time, true, out EKG, out PercEcho, out Echo10, out Echo50);
-                E_Values[i] = PercEcho.Max();
+                E_Values[r] = PercEcho.Max();
             }
 
             return E_Values;
@@ -966,14 +1028,20 @@ namespace Pachyderm_Acoustic
         /// <returns>On Mesh with color assignments matching the input parameters and output variables.</returns>
         public static double[] Get_Clarity_Map(PachMapReceiver[] Rec_List, int C_Cutoff, int Octave, List<int> SrcID, bool Coherent_Superposition)
         {
+            return Get_Clarity_Map(Rec_List, C_Cutoff, Octave, SrcID, Coherent_Superposition, null);
+        }
+
+        public static double[] Get_Clarity_Map(PachMapReceiver[] Rec_List, int C_Cutoff, int Octave, List<int> SrcID, bool Coherent_Superposition, IReadOnlyList<int> receiverIndices)
+        {
             //T in ms.
             //Calculate C values...
-            double[] C_Values = new double[Rec_List[0].Rec_List.Length];
+            double[] C_Values = new double[receiverIndices?.Count ?? Rec_List[0].Rec_List.Length];
 
             if (Coherent_Superposition)
             {
-                for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+                for (int r = 0; r < C_Values.Length; r++)
                 {
+                    int i = receiverIndices == null ? r : receiverIndices[r];
                     double origin = SrcID.Min(source => ((Map_Receiver)Rec_List[source].Rec_List[i]).Direct_Time + Rec_List[source].delay_ms / 1000.0);
                     int length = SrcID.Max(source => (int)Math.Ceiling(Rec_List[source].SampleCT * 44100.0 / Rec_List[source].SampleRate +
                         (((Map_Receiver)Rec_List[source].Rec_List[i]).Direct_Time + Rec_List[source].delay_ms / 1000.0 - origin) * 44100)) + 16384;
@@ -1000,14 +1068,15 @@ namespace Pachyderm_Acoustic
 
                     for (int t = 0; t < hist.Length; t++) hist[t] *= hist[t];
 
-                    C_Values[i] = AcousticalMath.Clarity(hist, 44100, (double)C_Cutoff/1000d, 0, true);
+                    C_Values[r] = AcousticalMath.Clarity(hist, 44100, (double)C_Cutoff/1000d, 0, true);
                 }
             }
             else
             {
-                for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+                for (int r = 0; r < C_Values.Length; r++)
                 {
-                    C_Values[i] = AcousticalMath.Clarity(IR_Construction.ETCurve(null, null, Rec_List, Rec_List[0].CutOffTime, Rec_List[0].SampleRate, Octave, i, SrcID, true), Rec_List[0].SampleRate, (double)C_Cutoff / 1000d, SrcID.Min(source => Rec_List[source].delay_ms / 1000.0), false);
+                    int i = receiverIndices == null ? r : receiverIndices[r];
+                    C_Values[r] = AcousticalMath.Clarity(IR_Construction.ETCurve(null, null, Rec_List, Rec_List[0].CutOffTime, Rec_List[0].SampleRate, Octave, i, SrcID, true), Rec_List[0].SampleRate, (double)C_Cutoff / 1000d, SrcID.Min(source => Rec_List[source].delay_ms / 1000.0), false);
                 }
             }
 
@@ -1017,15 +1086,21 @@ namespace Pachyderm_Acoustic
         /// <summary>Calculate LF or LE in percent, using the Hybrid lateral-energy conventions.</summary>
         public static double[] Get_Lateral_Map(PachMapReceiver[] Rec_List, int Octave, List<int> SrcID, bool Coherent_Superposition, bool Fraction, double Altitude, double Azimuth, bool FaceSourceCenter)
         {
+            return Get_Lateral_Map(Rec_List, Octave, SrcID, Coherent_Superposition, Fraction, Altitude, Azimuth, FaceSourceCenter, null);
+        }
+
+        public static double[] Get_Lateral_Map(PachMapReceiver[] Rec_List, int Octave, List<int> SrcID, bool Coherent_Superposition, bool Fraction, double Altitude, double Azimuth, bool FaceSourceCenter, IReadOnlyList<int> receiverIndices)
+        {
             if (SrcID.Count == 0 || SrcID.Any(source => !Rec_List[source].Directional || Rec_List[source].Time1Pt || Rec_List[source].SampleCT <= 1))
                 throw new ArgumentException("Lateral parameters require time-resolved maps calculated with directionality tracking.");
 
             Point center = new Point(Rec_List.Average(source => source.Src.x), Rec_List.Average(source => source.Src.y), Rec_List.Average(source => source.Src.z));
-            double[] values = new double[Rec_List[0].Rec_List.Length];
+            double[] values = new double[receiverIndices?.Count ?? Rec_List[0].Rec_List.Length];
             int rate = Coherent_Superposition ? 44100 : Rec_List[0].SampleRate;
             int bands = Rec_List[0].Third_Oct ? 24 : 8;
-            for (int receiver = 0; receiver < values.Length; receiver++)
+            for (int r = 0; r < values.Length; r++)
             {
+                int receiver = receiverIndices == null ? r : receiverIndices[r];
                 double altitude = Altitude, azimuth = Azimuth;
                 if (FaceSourceCenter)
                 {
@@ -1074,7 +1149,7 @@ namespace Pachyderm_Acoustic
                         lateral[sample] *= lateral[sample] / rhoC;
                     }
                 }
-                values[receiver] = 100 * (Fraction ? AcousticalMath.Lateral_Fraction(total, lateral, rate, 0, Coherent_Superposition) :
+                values[r] = 100 * (Fraction ? AcousticalMath.Lateral_Fraction(total, lateral, rate, 0, Coherent_Superposition) :
                     AcousticalMath.Lateral_Efficiency(total, lateral, rate, 0, Coherent_Superposition));
             }
             return values;
@@ -1094,14 +1169,20 @@ namespace Pachyderm_Acoustic
         /// <returns>On Mesh with color assignments matching the input parameters and output variables.</returns>
         public static double[] Get_Definition_Map(PachMapReceiver[] Rec_List, int Octave, List<int> SrcID, bool Coherent_Superposition)
         {
+            return Get_Definition_Map(Rec_List, Octave, SrcID, Coherent_Superposition, null);
+        }
+
+        public static double[] Get_Definition_Map(PachMapReceiver[] Rec_List, int Octave, List<int> SrcID, bool Coherent_Superposition, IReadOnlyList<int> receiverIndices)
+        {
             //T in ms.
             //Calculate C values...
-            double[] D_Values = new double[Rec_List[0].Rec_List.Length];
+            double[] D_Values = new double[receiverIndices?.Count ?? Rec_List[0].Rec_List.Length];
 
             if (Coherent_Superposition)
             {
-                for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+                for (int r = 0; r < D_Values.Length; r++)
                 {
+                    int i = receiverIndices == null ? r : receiverIndices[r];
                     double origin = SrcID.Min(source => ((Map_Receiver)Rec_List[source].Rec_List[i]).Direct_Time + Rec_List[source].delay_ms / 1000.0);
                     int length = SrcID.Max(source => (int)Math.Ceiling(Rec_List[source].SampleCT * 44100.0 / Rec_List[source].SampleRate +
                         (((Map_Receiver)Rec_List[source].Rec_List[i]).Direct_Time + Rec_List[source].delay_ms / 1000.0 - origin) * 44100)) + 16384;
@@ -1128,14 +1209,15 @@ namespace Pachyderm_Acoustic
 
                     for (int t = 0; t < hist.Length; t++) hist[t] *= hist[t];
 
-                    D_Values[i] = AcousticalMath.Definition(hist, 44100, 0.05, 0, true);
+                    D_Values[r] = AcousticalMath.Definition(hist, 44100, 0.05, 0, true);
                 }
             }
             else
             {
-                for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+                for (int r = 0; r < D_Values.Length; r++)
                 {
-                    D_Values[i] = AcousticalMath.Definition(IR_Construction.ETCurve(null, null, Rec_List, Rec_List[0].CutOffTime, Rec_List[0].SampleRate, Octave, i, SrcID, true), Rec_List[0].SampleRate, 0.05, SrcID.Min(source => Rec_List[source].delay_ms / 1000.0), false);
+                    int i = receiverIndices == null ? r : receiverIndices[r];
+                    D_Values[r] = AcousticalMath.Definition(IR_Construction.ETCurve(null, null, Rec_List, Rec_List[0].CutOffTime, Rec_List[0].SampleRate, Octave, i, SrcID, true), Rec_List[0].SampleRate, 0.05, SrcID.Min(source => Rec_List[source].delay_ms / 1000.0), false);
                 }
             }
 
@@ -1156,15 +1238,21 @@ namespace Pachyderm_Acoustic
         /// <returns>On Mesh with color assignments matching the input parameters and output variables.</returns>
         public static double[] Get_RT_Map(PachMapReceiver[] Rec_List, int Decay_Depth, int Octave, List<int> SrcID, bool Coherent_Superposition)
         {
+            return Get_RT_Map(Rec_List, Decay_Depth, Octave, SrcID, Coherent_Superposition, null);
+        }
+
+        public static double[] Get_RT_Map(PachMapReceiver[] Rec_List, int Decay_Depth, int Octave, List<int> SrcID, bool Coherent_Superposition, IReadOnlyList<int> receiverIndices)
+        {
             //T in ms.
             //Calculate T-X values...
 
-            double[] RT_Values = new double[Rec_List[0].Rec_List.Length];
+            double[] RT_Values = new double[receiverIndices?.Count ?? Rec_List[0].Rec_List.Length];
 
             if (Coherent_Superposition)
             {
-                for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+                for (int r = 0; r < RT_Values.Length; r++)
                 {
+                    int i = receiverIndices == null ? r : receiverIndices[r];
                     double[] hist = new double[(int)Math.Ceiling(Rec_List[0].SampleCT * 44100.0 / Rec_List[0].SampleRate)];
 
                     int zero = 0;
@@ -1198,15 +1286,16 @@ namespace Pachyderm_Acoustic
                     for (int t = 0; t < hist.Length; t++) hist[t] *= hist[t];
 
                     double[] SI = AcousticalMath.Schroeder_Integral(hist);
-                    RT_Values[i] = AcousticalMath.T_X(SI, Decay_Depth, 44100);
+                    RT_Values[r] = AcousticalMath.T_X(SI, Decay_Depth, 44100);
                 }
             }
             else
             {
-                for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+                for (int r = 0; r < RT_Values.Length; r++)
                 {
+                    int i = receiverIndices == null ? r : receiverIndices[r];
                     double[] SI = AcousticalMath.Schroeder_Integral(IR_Construction.ETCurve(null, null, Rec_List, Rec_List[0].CutOffTime, Rec_List[0].SampleRate, Octave, i, SrcID, true));
-                    RT_Values[i] = AcousticalMath.T_X(SI, Decay_Depth, Rec_List[0].SampleRate);
+                    RT_Values[r] = AcousticalMath.T_X(SI, Decay_Depth, Rec_List[0].SampleRate);
                 }
             }
 
@@ -1296,14 +1385,20 @@ namespace Pachyderm_Acoustic
         /// <returns>On Mesh with color assignments matching the input parameters and output variables.</returns>
         public static double[] Get_EDT_Map(PachMapReceiver[] Rec_List, int Octave, List<int> SrcID, bool Coherent_Superposition)
         {
+            return Get_EDT_Map(Rec_List, Octave, SrcID, Coherent_Superposition, null);
+        }
+
+        public static double[] Get_EDT_Map(PachMapReceiver[] Rec_List, int Octave, List<int> SrcID, bool Coherent_Superposition, IReadOnlyList<int> receiverIndices)
+        {
             //T in ms.
             //Calculate C values...
-            double[] EDT_Values = new double[Rec_List[0].Rec_List.Length];
+            double[] EDT_Values = new double[receiverIndices?.Count ?? Rec_List[0].Rec_List.Length];
 
             if (Coherent_Superposition)
             {
-                for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+                for (int r = 0; r < EDT_Values.Length; r++)
                 {
+                    int i = receiverIndices == null ? r : receiverIndices[r];
                     double[] hist = new double[(int)Math.Ceiling(Rec_List[0].SampleCT * 44100.0 / Rec_List[0].SampleRate)];
 
                     int zero = 0;
@@ -1337,15 +1432,16 @@ namespace Pachyderm_Acoustic
                     for (int t = 0; t < hist.Length; t++) hist[t] *= hist[t];
 
                     double[] SI = AcousticalMath.Schroeder_Integral(hist);
-                    EDT_Values[i] = AcousticalMath.EarlyDecayTime(SI, 44100);
+                    EDT_Values[r] = AcousticalMath.EarlyDecayTime(SI, 44100);
                 }
             }
             else
             {
-                for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+                for (int r = 0; r < EDT_Values.Length; r++)
                 {
+                    int i = receiverIndices == null ? r : receiverIndices[r];
                     double[] SI = AcousticalMath.Schroeder_Integral(IR_Construction.ETCurve(null, null, Rec_List, Rec_List[0].CutOffTime, Rec_List[0].SampleRate, Octave, i, SrcID, true));
-                    EDT_Values[i] = AcousticalMath.EarlyDecayTime(SI, Rec_List[0].SampleRate);
+                    EDT_Values[r] = AcousticalMath.EarlyDecayTime(SI, Rec_List[0].SampleRate);
                 }
             }
 
@@ -1367,14 +1463,20 @@ namespace Pachyderm_Acoustic
         /// <returns>On Mesh with color assignments matching the input parameters and output variables.</returns>
         public static double[] Get_G_Map(PachMapReceiver[] Rec_List, int Octave, double SWL, int SrcID, bool Coherent_Superposition)
         {
+            return Get_G_Map(Rec_List, Octave, SWL, SrcID, Coherent_Superposition, null);
+        }
+
+        public static double[] Get_G_Map(PachMapReceiver[] Rec_List, int Octave, double SWL, int SrcID, bool Coherent_Superposition, IReadOnlyList<int> receiverIndices)
+        {
             //T in ms.
             //Calculate C values...
-            double[] G_Values = new double[Rec_List[0].Rec_List.Length];
+            double[] G_Values = new double[receiverIndices?.Count ?? Rec_List[0].Rec_List.Length];
 
             if (Coherent_Superposition)
             {
-                for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+                for (int r = 0; r < G_Values.Length; r++)
                 {
+                    int i = receiverIndices == null ? r : receiverIndices[r];
                     double[] hist = new double[(int)Math.Ceiling(Rec_List[0].SampleCT * 44100.0 / Rec_List[0].SampleRate)];
 
                     int zero = 0;
@@ -1408,14 +1510,15 @@ namespace Pachyderm_Acoustic
 
                     for (int j = 0; j < hist.Length; j++) hist[j] *= hist[j];
 
-                    G_Values[i] = AcousticalMath.Strength(hist, SWL, Coherent_Superposition);
+                    G_Values[r] = AcousticalMath.Strength(hist, SWL, Coherent_Superposition);
                 }
             }
             else
             {
-                for (int i = 0; i < Rec_List[0].Rec_List.Length; i++)
+                for (int r = 0; r < G_Values.Length; r++)
                 {
-                    G_Values[i] = AcousticalMath.Strength(Rec_List[SrcID].Rec_List[i].GetEnergyHistogram(Octave), SWL, Coherent_Superposition);
+                    int i = receiverIndices == null ? r : receiverIndices[r];
+                    G_Values[r] = AcousticalMath.Strength(Rec_List[SrcID].Rec_List[i].GetEnergyHistogram(Octave), SWL, Coherent_Superposition);
                 }
             }
 
@@ -1789,6 +1892,7 @@ namespace Pachyderm_Acoustic
         public class Map_Receiver : Spherical_Receiver
         {
             public double Direct_Time;
+            private readonly bool lineArrivalReference;
             bool Time1PtHistogram { get { return Recs.Energy[0].Length == 1; } }
             /// <summary>
             /// Use this constructor only for reading in data.
@@ -1834,20 +1938,21 @@ namespace Pachyderm_Acoustic
                 Radius2 = Radius * Radius;
                 this.Rho_C = rho * Sound_Speed;
                 this.SizeMod = 1 / (Math.PI * Radius2);
-                if (Src is SourceCluster)
+                double Distance(Source source)
                 {
-                    SourceCluster SrcC = (SourceCluster)Src;
-                    foreach (Source s in SrcC.Sources)
-                    {
-                        double Lx = Src.Origin.x - Origin.x, Ly = Src.Origin.y - Origin.y, Lz = Src.Origin.z - Origin.z;
-                        double dt = Math.Sqrt(Lx * Lx + Ly * Ly + Lz * Lz) / C_Sound;
-                        Direct_Time = Math.Min(Direct_Time, dt);
-                    }
+                    Point position = source is LineSource line ? line.ClosestPoint(Origin, out _, out _) : source.Origin;
+                    return (position - Origin).Length();
+                }
+
+                if (Src is SourceCluster cluster)
+                {
+                    lineArrivalReference = cluster.Sources.Any(source => source is LineSource);
+                    if (lineArrivalReference) Direct_Time = cluster.Sources.Min(Distance) / C_Sound;
                 }
                 else
                 {
-                    double L1x = Src.Origin.x - Origin.x, L1y = Src.Origin.y - Origin.y, L1z = Src.Origin.z - Origin.z;
-                    Direct_Time = Math.Sqrt(L1x * L1x + L1y * L1y + L1z * L1z) / C_Sound;
+                    lineArrivalReference = Src is LineSource;
+                    Direct_Time = Distance(Src) / C_Sound;
                 }
 
                 if (Src.ThirdOctave)
@@ -1896,12 +2001,13 @@ namespace Pachyderm_Acoustic
                 double t = (t1 + t2) / 2;
                 if (t > 0 && t * t < SqDistance(endPt.x, endPt.y, endPt.z, r.x, r.y, r.z))
                 {
-                    double raytime = t / C_Sound + r.t_sum - Direct_Time;
+                    double arrival = t / C_Sound + r.t_sum;
+                    double raytime = arrival - Direct_Time;
+                    double attenuationDistance = (lineArrivalReference ? arrival : raytime) * C_Sound;
                     foreach (int group in r.Freq_Bands)
                         for (int component = 0; component < (r.ThirdOctave ? 3 : 1); component++)
                         {
                             int band = r.ThirdOctave ? 3 * group + component : group;
-                            double attenuationDistance = raytime * C_Sound;
                             double energy = r.Energy[band] * Math.Pow(10, -.1 * Atten[band] * attenuationDistance) * SizeMod * MediumLoss(r, band, t);
                             Recs.Add(Time1PtHistogram ? 0 : raytime, energy, -r.dx, -r.dy, -r.dz, Rho_C, band);
                             if (Reflection_Analysis_Data != null)
@@ -1932,13 +2038,15 @@ namespace Pachyderm_Acoustic
                 double t = (t1 + t2) / 2;
                 if (t > 0 && t * t < SqDistance(endPt.x, endPt.y, endPt.z, R.x, R.y, R.z))
                 {
-                    double raytime = t / C_Sound + R.t_sum - Direct_Time;
+                    double arrival = t / C_Sound + R.t_sum;
+                    double raytime = arrival - Direct_Time;
+                    double attenuationDistance = (lineArrivalReference ? arrival : raytime) * C_Sound;
                     if (R.BandCount > 1)
                     {
                         for (int cband = 0; cband < R.BandCount; cband++)
                         {
                             int band = R.BandStart + cband;
-                            double energy = (R.Intensity * R.Fractions[cband]) * Math.Pow(10, -.1 * Atten[band] * raytime * C_Sound) * SizeMod * MediumLoss(R, band, t);
+                            double energy = (R.Intensity * R.Fractions[cband]) * Math.Pow(10, -.1 * Atten[band] * attenuationDistance) * SizeMod * MediumLoss(R, band, t);
                             Recs.Add(Time1PtHistogram ? 0 : raytime, energy, -R.dx, -R.dy, -R.dz, Rho_C, band);
                             int kind = R.IsSpecular ? (R.WasScattered ? 2 : 0) : 1;
                             int sample = Time1PtHistogram ? 0 : (int)(raytime * Recs.SampleRate);
@@ -1947,7 +2055,7 @@ namespace Pachyderm_Acoustic
                         }
                         return;
                     }
-                    double energyOctave = R.Intensity * Math.Pow(10, -.1 * Atten[R.Octave] * raytime * C_Sound) * SizeMod * MediumLoss(R, R.Octave, t);
+                    double energyOctave = R.Intensity * Math.Pow(10, -.1 * Atten[R.Octave] * attenuationDistance) * SizeMod * MediumLoss(R, R.Octave, t);
                     Recs.Add(Time1PtHistogram ? 0 : raytime, energyOctave, -R.dx, -R.dy, -R.dz, Rho_C, R.Octave);// / (1.33333333333333 * Math.PI * Min_Radius2 * Min_Radius), EndPt - R.Origin, R.Octave);//R.Scat_Mod * // - Direct_Time
                     int kindOctave = R.IsSpecular ? (R.WasScattered ? 2 : 0) : 1;
                     int sampleOctave = Time1PtHistogram ? 0 : (int)(raytime * Recs.SampleRate);
