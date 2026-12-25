@@ -1,0 +1,9 @@
+<Project>
+  <PropertyGroup>
+    <RhinoSystemDirectory Condition="'$(RhinoSystemDirectory)' == '' and $([MSBuild]::IsOSPlatform('OSX'))">/Applications/Rhino 8.app/Contents/Frameworks/RhCore.framework/Resources</RhinoSystemDirectory>
+    <RhinoSystemDirectory Condition="'$(RhinoSystemDirectory)' == ''">$(ProgramW6432)/Rhino 8/System</RhinoSystemDirectory>
+    <EtoAssemblyPath Condition="'$(EtoAssemblyPath)' == ''">$(RhinoSystemDirectory)/Eto.dll</EtoAssemblyPath>
+    <GrasshopperDirectory Condition="'$(GrasshopperDirectory)' == '' and $([MSBuild]::IsOSPlatform('OSX'))">$(RhinoSystemDirectory)/ManagedPlugIns/GrasshopperPlugin.rhp</GrasshopperDirectory>
+    <GrasshopperDirectory Condition="'$(GrasshopperDirectory)' == ''">$(RhinoSystemDirectory)/../Plug-ins/Grasshopper</GrasshopperDirectory>
+  </PropertyGroup>
+</Project>

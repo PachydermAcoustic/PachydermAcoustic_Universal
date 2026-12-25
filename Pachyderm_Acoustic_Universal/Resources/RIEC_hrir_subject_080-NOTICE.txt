@@ -1,0 +1,15 @@
+RIEC HRTF dataset, subject 080 (RIEC_hrir_subject_080.sofa)
+Copyright (c) 2013 Advanced Acoustic Information Systems Laboratory,
+Research Institute of Electrical Communication, Tohoku University.
+
+The data have separate terms from the Pachyderm software. For research,
+academic and educational use, cite both the database and the paper below.
+Commercial use requires prior permission. Modified data may not be shared.
+The SOFA file itself gives no redistribution license. Contact the authors
+before redistributing this copy. Contact: hrtf@riec.tohoku.ac.jp.
+
+https://www.riec.tohoku.ac.jp/pub/hrtf/index.html
+K. Watanabe, Y. Iwaya, Y. Suzuki, S. Takane, and S. Sato (2014).
+Dataset of head-related transfer functions measured with a circular
+loudspeaker array. Acoustical Science and Technology 35(3), 159-165.
+https://doi.org/10.1250/ast.35.159

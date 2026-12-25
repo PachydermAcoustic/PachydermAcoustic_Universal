@@ -23,7 +23,7 @@ namespace Pachyderm_Acoustic
 {
     public partial class Pach_Properties
     {
-        string SettingsPath;
+        private readonly string SettingsPath;
 
         int GeometrySystem;
         int Priority;
@@ -50,20 +50,57 @@ namespace Pachyderm_Acoustic
             }
         }
 
-        private Pach_Properties()
-        {
-            SettingsPath = System.Environment.GetFolderPath(System.Environment.SpecialFolder.ApplicationData) + "\\Pachyderm";
-            if (!System.IO.Directory.Exists(SettingsPath)) System.IO.Directory.CreateDirectory(SettingsPath);
-            SettingsPath += "\\Pach_Settings.pset";
+        private static readonly string AppData = System.Environment.GetFolderPath(
+            System.Environment.SpecialFolder.ApplicationData, System.Environment.SpecialFolderOption.Create);
+        public static string DefaultLibraryDirectory { get; } = Path.Combine(AppData, "Pachyderm");
+        private static readonly string LegacyDirectory = AppData + @"\Pachyderm";
 
-            Recover_Settings();
-        }
+        private Pach_Properties() : this(DefaultLibraryDirectory) { }
 
         public Pach_Properties(string Path_to_Settings_Folder)
         {
-            SettingsPath = Path_to_Settings_Folder;
-            SettingsPath += "\\Pach_Settings.pset";
+            Directory.CreateDirectory(Path_to_Settings_Folder);
+            SettingsPath = Path.Combine(Path_to_Settings_Folder, "Pach_Settings.pset");
+            if (!OperatingSystem.IsWindows())
+            {
+                string oldFolder = Path_to_Settings_Folder == DefaultLibraryDirectory
+                    ? LegacyDirectory : Path_to_Settings_Folder;
+                CopyLegacyFile(oldFolder + @"\Pach_Settings.pset", SettingsPath);
+            }
+
             Recover_Settings();
+            RecoverMaterialFiles();
+        }
+
+        private void RecoverMaterialFiles()
+        {
+            if (OperatingSystem.IsWindows()) return;
+            if (LibraryPath == LegacyDirectory) LibraryPath = DefaultLibraryDirectory;
+            if (LibraryPath == DefaultLibraryDirectory)
+            {
+                Directory.CreateDirectory(LibraryPath);
+                foreach (string fileName in new[] { "Acoustic_Materials_and_ECCs.csv", "Wall_Assemblies_EC.csv",
+                                                   "Acoustic_Materials_and_ECCs_Sideload.csv", "Wall_Assemblies_EC_Sideload.csv" })
+                    CopyLegacyFile(Path.Combine(LegacyDirectory, fileName), Path.Combine(LibraryPath, fileName));
+            }
+            if (!Directory.Exists(LibraryPath)) return;
+            string oldFolder = LibraryPath == DefaultLibraryDirectory ? LegacyDirectory : LibraryPath;
+            foreach (string fileName in new[] { "Pach_Materials_Library.txt", "Pach_Isolation_Library.txt" })
+                CopyLegacyFile(oldFolder + @"\" + fileName, Path.Combine(LibraryPath, fileName));
+        }
+
+        // Earlier Unix builds treated backslashes as literal filename characters.
+        private static void CopyLegacyFile(string source, string destination)
+        {
+            if (File.Exists(destination) || !File.Exists(source)) return;
+            try
+            {
+                File.Copy(source, destination);
+            }
+            catch (IOException) when (File.Exists(destination))
+            {
+                // Another host created the destination first.
+            }
         }
 
         private void Recover_Settings()
@@ -76,7 +113,11 @@ namespace Pachyderm_Acoustic
             {
                 string p_version = Reader.ReadString();
                 string newversion = Utilities.PachTools.Version();
-                if (p_version != newversion) newSettings(ref Reader, ref Writer);
+                if (p_version != newversion)
+                {
+                    newSettings(ref Reader, ref Writer);
+                    return;
+                }
 
                 //2. Geometry System(int)
                 GeometrySystem = Reader.ReadInt32();
@@ -195,7 +236,7 @@ namespace Pachyderm_Acoustic
             MaxPolys = 3;
             Writer.Write(3);
             //8. Material Library Path
-            LibraryPath = System.Environment.GetFolderPath(System.Environment.SpecialFolder.ApplicationData) + "\\Pachyderm";
+            LibraryPath = DefaultLibraryDirectory;
             //mlPath = System.IO.Path.GetDirectoryName(mlPath);
             Writer.Write(LibraryPath);
             //9. Save Results after simulation?
@@ -361,6 +402,7 @@ namespace Pachyderm_Acoustic
             set 
             {
                 LibraryPath = value;
+                RecoverMaterialFiles();
                 Commit_Settings();
             }
         }

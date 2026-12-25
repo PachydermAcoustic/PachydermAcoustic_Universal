@@ -1,0 +1,35 @@
+<Project>
+  <!-- This is part of Universal. Copy the native runtime transitively to each host. -->
+  <PropertyGroup>
+    <MiniAudioFile Condition="$([MSBuild]::IsOSPlatform('OSX'))">libpach_miniaudio.dylib</MiniAudioFile>
+    <MiniAudioFile Condition="$([MSBuild]::IsOSPlatform('Windows'))">pach_miniaudio.dll</MiniAudioFile>
+    <MiniAudioFile Condition="$([MSBuild]::IsOSPlatform('Linux'))">libpach_miniaudio.so</MiniAudioFile>
+    <MiniAudioDir>$(BaseIntermediateOutputPath)miniaudio/$(NETCoreSdkRuntimeIdentifier)/$(Configuration)/</MiniAudioDir>
+    <MiniAudioOutput>$(MiniAudioDir)$(MiniAudioFile)</MiniAudioOutput>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MiniAudioFile)' != ''">
+    <Content Include="$(MiniAudioOutput)" Link="$(MiniAudioFile)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="BuildMiniAudio" BeforeTargets="PrepareForBuild"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(MiniAudioFile)' != ''"
+          Inputs="miniaudio/playback.c;miniaudio/miniaudio.h;miniaudio/Playback.targets;miniaudio/build.cmd"
+          Outputs="$(MiniAudioOutput)">
+    <MakeDir Directories="$(MiniAudioDir)" />
+    <!-- Multiple hosts can build Universal concurrently. Only publish a finished binary. -->
+    <PropertyGroup>
+      <MiniAudioTempDir>$(MiniAudioDir)$([System.Guid]::NewGuid())/</MiniAudioTempDir>
+    </PropertyGroup>
+    <MakeDir Directories="$(MiniAudioTempDir)" />
+    <Exec Condition="$([MSBuild]::IsOSPlatform('OSX'))"
+          Command="clang -dynamiclib -install_name @rpath/$(MiniAudioFile) -O2 -arch arm64 -arch x86_64 -fvisibility=hidden -DMA_NO_RUNTIME_LINKING -framework CoreFoundation -framework CoreAudio -framework AudioToolbox miniaudio/playback.c -o &quot;$(MiniAudioTempDir)$(MiniAudioFile)&quot;" />
+    <Exec Condition="$([MSBuild]::IsOSPlatform('Linux'))"
+          Command="cc -shared -O2 -fPIC -fvisibility=hidden miniaudio/playback.c -o &quot;$(MiniAudioTempDir)$(MiniAudioFile)&quot; -lm -lpthread -ldl" />
+    <Exec Condition="$([MSBuild]::IsOSPlatform('Windows'))"
+          Command="call miniaudio\build.cmd &quot;$(MiniAudioTempDir)$(MiniAudioFile)&quot;" />
+    <Move SourceFiles="$(MiniAudioTempDir)$(MiniAudioFile)" DestinationFiles="$(MiniAudioOutput)" />
+    <RemoveDir Directories="$(MiniAudioTempDir)" />
+    <ItemGroup>
+      <FileWrites Include="$(MiniAudioOutput)" />
+    </ItemGroup>
+  </Target>
+</Project>

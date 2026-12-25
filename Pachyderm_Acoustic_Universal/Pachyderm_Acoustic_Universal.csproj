@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Rhino.props" />
 	<PropertyGroup>
     <UseRhinoEto Condition="'$(UseRhinoEto)' == '' and '$(SolutionName)' == 'Pachyderm_Desktop'">false</UseRhinoEto>
 		<TargetFramework>net7.0</TargetFramework>
@@ -21,10 +22,10 @@
 		<EnableSourceControlManagerQueries>true</EnableSourceControlManagerQueries>
 	</PropertyGroup>
 	<ItemGroup>
-		<ProjectReference Include="..\..\..\Hare\Hare.csproj" />
+		<ProjectReference Include="..\..\Hare\Hare.csproj" />
 	</ItemGroup>
 	<ItemGroup>
-		<PackageReference Include="HDF.PInvoke.1.10" Version="1.10.612" />
+		<PackageReference Include="PureHDF" Version="2.2.0" />
 		<PackageReference Include="MathNet.Numerics" Version="5.0.0" />
 	</ItemGroup>
 	<ItemGroup>
@@ -38,8 +39,8 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<Reference Include="Eto" Condition="'$(UseRhinoEto)' != 'false' and Exists('..\..\..\..\..\..\..\..\Program Files\Rhino 8\System\Eto.dll')"><Private>false</Private>
-			<HintPath>..\..\..\..\..\..\..\..\Program Files\Rhino 8\System\Eto.dll</HintPath>
+		<Reference Include="Eto" Condition="'$(UseRhinoEto)' != 'false' and Exists('$(EtoAssemblyPath)')"><Private>false</Private>
+			<HintPath>$(EtoAssemblyPath)</HintPath>
 		</Reference>
 	</ItemGroup>
 	<PropertyGroup>
@@ -56,11 +57,11 @@
   </PropertyGroup>
   <!-- NuGet restores project references without their build-only AdditionalProperties. -->
   <Target Name="UseHostEtoReference" AfterTargets="ResolveLockFileReferences" BeforeTargets="ResolveAssemblyReferences"
-          Condition="'$(UseRhinoEto)' != 'false' and Exists('..\..\..\..\..\..\..\..\Program Files\Rhino 8\System\Eto.dll')">
+          Condition="'$(UseRhinoEto)' != 'false' and Exists('$(EtoAssemblyPath)')">
     <ItemGroup>
       <_NuGetEtoReference Include="@(Reference->WithMetadataValue('NuGetPackageId', 'Eto.Forms'))" />
       <Reference Remove="@(_NuGetEtoReference);Eto" />
-      <Reference Include="Eto" HintPath="..\..\..\..\..\..\..\..\Program Files\Rhino 8\System\Eto.dll" Private="false" />
+      <Reference Include="Eto" HintPath="$(EtoAssemblyPath)" Private="false" />
     </ItemGroup>
   </Target>
   <Target Name="ValidateHostEtoReference" BeforeTargets="CoreCompile" DependsOnTargets="ResolveReferences"
@@ -75,4 +76,8 @@
     <Error Condition="'%(_HostEtoIdentity.PublicKeyToken)' != '552281e97c755530'"
            Text="A Rhino library must reference the signed host Eto assembly. The standalone NuGet Eto assembly cannot be used here." />
   </Target>
+  <ItemGroup>
+    <Content Include="ThirdParty/*.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Import Project="miniaudio/Playback.targets" />
 </Project>

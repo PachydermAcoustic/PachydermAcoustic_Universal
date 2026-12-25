@@ -16,12 +16,11 @@
 //'License along with Pachyderm-Acoustic; if not, write to the Free Software 
 //'Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA. 
 
-using HDF.PInvoke;
+using PureHDF;
 using System;
 using System.Linq;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text;
+using System.IO;
 using Hare.Geometry;
 using Vector = Hare.Geometry.Vector;
 using Pachyderm_Acoustic.Utilities;
@@ -63,30 +62,20 @@ namespace Pachyderm_Acoustic
 
             public HRTF(string SofafilePath)
             {
-                // Open the .SOFA file
-                long fileId = H5F.open(SofafilePath, H5F.ACC_RDONLY);
-                if (fileId < 0)
+                using (var file = H5File.OpenRead(SofafilePath))
                 {
-                    Console.WriteLine("Error opening file.");
-                    return;
-                }
+                    if (file.AttributeExists("Conventions") &&
+                        !file.Attribute("Conventions").Read<string>().Contains("SOFA", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Expected a SOFA file containing head-related impulse responses.");
 
-                try
-                {
-                    // Read the SOFA Conventions attribute
-                    string Conv = ReadGlobalString(fileId, "Conventions");
-                    string Conv_SOFA = ReadGlobalString(fileId, "SOFAConventions");
-                    emitterdirs = ReadSourcePosition(fileId);
-                    Fs = ReadSamplingFrequency(fileId);
+                    emitterdirs = ReadSourcePosition(file);
+                    Fs = ReadSamplingFrequency(file);
+                    HRIR = ReadImpulseResponses(file, emitterdirs.GetLength(0));
 
                     // Tolerances for dataset validation should be treated with a pinch of salt - they are somewhat arbitrary but based on experience with a range of datasets
 
                     AngularDistancePass = CheckHrtfAngularDistance();
                     GlobeCoveragePass = CheckHrtfGlobeCoverage(15.0);
-
-                    AvgAngularDistanceFrontal = GetAvgAngularDistanceFrontal();
-                    AvgAngularDistanceRear = GetAvgAngularDistanceRear();
-                    MaxCoverageGap = GetMaxCoverageGap();
 
                     if (!AngularDistancePass && !GlobeCoveragePass)
                     {
@@ -177,9 +166,6 @@ namespace Pachyderm_Acoustic
                         }
                     }
 
-                    // Read HRIR data
-                    ReadHrtfDataset(fileId, "Data.IR");
-
                     var validHRIRs = new List<double[][]>();
                     var validTranslations = new List<double[]>();
                     var validDirections = new List<Vector>();
@@ -205,10 +191,6 @@ namespace Pachyderm_Acoustic
                     Loaded_HRIR_44100 = validHRIRs.ToArray(); // Store HRIRs resampled to 44100 Hz - useful for many applications and can be retrieved quickly
                     Translation = validTranslations.ToArray();
                     Directions = validDirections.ToArray();
-                }
-                finally
-                {
-                    H5F.close(fileId);
                 }
             }
 
@@ -355,314 +337,90 @@ namespace Pachyderm_Acoustic
                 return MaxCoverageGap;
             }
 
-            public int ReadSamplingFrequency(long fileId)
+            /// <summary>Original sampling frequency of the loaded SOFA measurements in Hz.</summary>
+            public int SamplingFrequency => Fs;
+
+            private static IH5Dataset RequiredDataset(IH5Group file, string name)
             {
-                long datasetId = H5D.open(fileId, "/Data.SamplingRate");
-                if (datasetId < 0)
-                {
-                    throw new Exception("Failed to open dataset '/Data.SamplingRate'. This dataset is required to get the sampling frequency.");
-                }
-
-                try
-                {
-                    long typeId = H5D.get_type(datasetId);
-                    if (typeId < 0)
-                    {
-                        throw new Exception("Failed to get datatype for '/Data.SamplingRate'.");
-                    }
-
-                    try
-                    {
-                        double[] Fs = new double[1];
-                        GCHandle hnd = GCHandle.Alloc(Fs, GCHandleType.Pinned);
-
-                        try
-                        {
-                            IntPtr ptr = hnd.AddrOfPinnedObject();
-                            if (H5D.read(datasetId, typeId, H5S.ALL, H5S.ALL, H5P.DEFAULT, ptr) < 0)
-                            {
-                                throw new Exception("Failed to read '/Data.SamplingRate'.");
-                            }
-
-                            System.Diagnostics.Debug.WriteLine($"Input sampling rate: {(int)Math.Round(Fs[0])} Hz");
-                            System.Diagnostics.Debug.WriteLine("Output sampling rate (target): 44100 Hz");
-                            return (int)Math.Round(Fs[0]);
-                        }
-                        finally
-                        {
-                            hnd.Free();
-                        }
-                    }
-                    finally
-                    {
-                        H5T.close(typeId);
-                    }
-                }
-                finally
-                {
-                    H5D.close(datasetId);
-                }
+                if (!file.LinkExists(name))
+                    throw new InvalidDataException($"The SOFA file is missing {name}.");
+                return file.Dataset(name);
             }
 
-            private double[,] ReadSourcePosition(long fileId)
+            private static int ReadSamplingFrequency(IH5Group file)
             {
-                string[] candidates = { "SourcePosition", "EmitterPosition" };
+                var data = RequiredDataset(file, "Data.SamplingRate");
+                if (data.Space.Dimensions.Any(size => size != 1))
+                    throw new InvalidDataException("Expected one SOFA sampling frequency.");
 
-                foreach (var name in candidates)
-                {
-                    long datasetId = H5D.open(fileId, name);
-                    if (datasetId < 0)
-                    {
-                        Console.WriteLine($"Dataset {name} not found.");
-                        continue;
-                    }
-
-                    long spaceId = -1;
-
-                    try
-                    {
-                        spaceId = H5D.get_space(datasetId);
-                        if (spaceId < 0)
-                        {
-                            Console.WriteLine($"Error getting dataspace for {name}.");
-                            continue;
-                        }
-
-                        ulong[] dims = new ulong[2];
-                        if (H5S.get_simple_extent_dims(spaceId, dims, null) < 0)
-                        {
-                            Console.WriteLine($"Error getting dataset dimensions for {name}.");
-                            continue;
-                        }
-
-                        // Accept either N x 3 or 3 x N
-                        bool transposed = false;
-                        int numSources;
-                        if (dims[1] == 3)
-                        {
-                            numSources = (int)dims[0]; // N x 3
-                        }
-                        else if (dims[0] == 3)
-                        {
-                            transposed = true; // 3 x N
-                            numSources = (int)dims[1];
-                        }
-                        else
-                        {
-                            Console.WriteLine($"Unexpected {name} format. Expected Nx3 or 3xN, got {dims[0]}x{dims[1]}.");
-                            return null;
-                        }
-
-                        // Flat buffer
-                        int len = numSources * 3;
-                        double[] flat = new double[len];
-
-                        // Pin the flat buffer
-                        GCHandle h = GCHandle.Alloc(flat, GCHandleType.Pinned);
-                        try
-                        {
-                            IntPtr ptr = h.AddrOfPinnedObject();
-
-                            if (H5D.read(datasetId, H5T.NATIVE_DOUBLE, H5S.ALL, H5S.ALL, H5P.DEFAULT, ptr) < 0)
-                            {
-                                Console.WriteLine($"Failed to read {name} dataset.");
-                                continue;
-                            }
-                        }
-                        finally
-                        {
-                            h.Free();
-                        }
-
-                        // Build final result [numSources, 2] (azimuth, elevation)
-                        double[,] result = new double[numSources, 2];
-                        if (!transposed)
-                        {
-                            for (int i = 0; i < numSources; ++i)
-                            {
-                                result[i, 0] = flat[i * 3 + 0]; // azimuth
-                                result[i, 1] = flat[i * 3 + 1]; // elevation
-                            }
-                        }
-                        else
-                        {
-                            for (int i = 0; i < numSources; ++i)
-                            {
-                                result[i, 0] = flat[0 * numSources + i]; // azimuth row
-                                result[i, 1] = flat[1 * numSources + i]; // elevation row
-                            }
-                        }
-
-                        Console.WriteLine($"Read {numSources} source positions from {name}.");
-                        return result;
-                    }
-                    finally
-                    {
-                        if (spaceId >= 0) H5S.close(spaceId);
-                        if (datasetId >= 0) H5D.close(datasetId);
-                    }
-                }
-
-                Console.WriteLine("No valid SourcePosition or EmitterPosition dataset found.");
-                return null;
+                double rate = data.Type.Class == H5DataTypeClass.FixedPoint && data.Type.Size == 4
+                    ? (data.Type.FixedPoint.IsSigned ? (double)data.Read<int>() : data.Read<uint>())
+                    : ReadNumbers(data).Single();
+                if (!double.IsFinite(rate) || rate < 1 || rate > int.MaxValue)
+                    throw new InvalidDataException("Invalid SOFA sampling frequency.");
+                return (int)Math.Round(rate);
             }
 
-            private string ReadGlobalString(long fileId, string Field)
+            // PureHDF needs the on-disk precision. Convert only after decoding the dataset.
+            private static double[] ReadNumbers(IH5Dataset data)
             {
-                // Open the attribute
-                long attrId = H5A.open_by_name(fileId, "/", Field, H5P.DEFAULT, H5P.DEFAULT);
-                if (attrId < 0)
+                return (data.Type.Class, data.Type.Size) switch
                 {
-                    H5F.close(fileId);
-                    return null;
-                }
-
-                // Get the datatype of the attribute
-                long typeId = H5A.get_type(attrId);
-                if (typeId < 0)
-                {
-                    H5A.close(attrId);
-                    H5F.close(fileId);
-                    return null;
-                }
-
-                // Determine the size of the attribute
-                IntPtr size = H5T.get_size(typeId);
-                byte[] buffer = new byte[size.ToInt32()];
-
-                // Read the attribute
-                GCHandle pinnedArray = GCHandle.Alloc(buffer, GCHandleType.Pinned);
-                IntPtr pointer = pinnedArray.AddrOfPinnedObject();
-                if (H5A.read(attrId, typeId, pointer) < 0)
-                {
-                    Console.WriteLine("Error reading attribute.");
-                    pinnedArray.Free();
-                    H5T.close(typeId);
-                    H5A.close(attrId);
-                    return null;
-                }
-                pinnedArray.Free();
-
-                // Convert the byte array to a string
-                string conventions = Encoding.ASCII.GetString(buffer).TrimEnd('\0');
-
-                // Close resources
-                H5T.close(typeId);
-                H5A.close(attrId);
-
-                return conventions;
+                    (H5DataTypeClass.FloatingPoint, 8) => data.Read<double[]>(),
+                    (H5DataTypeClass.FloatingPoint, 4) => Array.ConvertAll(data.Read<float[]>(), x => (double)x),
+                    _ => throw new InvalidDataException($"Expected 32- or 64-bit floating-point values in {data.Name}.")
+                };
             }
 
-            private float[] ReadSourcePositionUnits(long fileId)
+            private static double[,] ReadSourcePosition(IH5Group file)
             {
-                // Open the attribute
-                long attrId = H5A.open_by_name(fileId, "SourcePosition", "Units", H5P.DEFAULT, H5P.DEFAULT);
-                if (attrId < 0)
+                string name = file.LinkExists("SourcePosition") ? "SourcePosition" : "EmitterPosition";
+                if (!file.LinkExists(name))
+                    throw new InvalidDataException("The SOFA file is missing SourcePosition and EmitterPosition.");
+                var data = file.Dataset(name);
+                var dims = data.Space.Dimensions;
+                if (dims.Length != 2 || (dims[1] != 3 && dims[0] != 3) || dims.Contains(0UL))
+                    throw new InvalidDataException($"Expected an N x 3 or 3 x N array in {data.Name}.");
+
+                bool transposed = dims[1] != 3;
+                int count = checked((int)dims[transposed ? 1 : 0]);
+                var values = ReadNumbers(data);
+                var angles = new double[count, 2];
+                for (int i = 0; i < count; i++)
                 {
-                    H5F.close(fileId);
-                    return null;
+                    angles[i, 0] = values[transposed ? i : i * 3];
+                    angles[i, 1] = values[transposed ? count + i : i * 3 + 1];
+                    if (!double.IsFinite(angles[i, 0]) || !double.IsFinite(angles[i, 1]))
+                        throw new InvalidDataException($"Invalid source angles at measurement {i}.");
                 }
-
-                // Get the datatype of the attribute
-                long typeId = H5A.get_type(attrId);
-                if (typeId < 0)
-                {
-                    H5A.close(attrId);
-                    H5F.close(fileId);
-                    return null;
-                }
-
-                // Get the dataspace of the attribute
-                long spaceId = H5A.get_space(attrId);
-                if (spaceId < 0)
-                {
-                    H5T.close(typeId);
-                    H5A.close(attrId);
-                    return null;
-                }
-
-                // Determine the number of elements in the dataspace
-                ulong[] dims = new ulong[1];
-                int rank = H5S.get_simple_extent_dims(spaceId, dims, null);
-                if (rank < 0)
-                {
-                    Console.WriteLine("Error getting dataspace dimensions.");
-                    H5S.close(spaceId);
-                    H5T.close(typeId);
-                    H5A.close(attrId);
-                    return null;
-                }
-
-                // Allocate a buffer for the float array
-                float[] buffer = new float[dims[0]];
-
-                // Read the attribute
-                GCHandle pinnedArray = GCHandle.Alloc(buffer, GCHandleType.Pinned);
-                IntPtr pointer = pinnedArray.AddrOfPinnedObject();
-                if (H5A.read(attrId, typeId, pointer) < 0)
-                {
-                    Console.WriteLine("Error reading attribute.");
-                    pinnedArray.Free();
-                    H5S.close(spaceId);
-                    H5T.close(typeId);
-                    H5A.close(attrId);
-                    return null;
-                }
-                pinnedArray.Free();
-
-                // Close resources
-                H5S.close(spaceId);
-                H5T.close(typeId);
-                H5A.close(attrId);
-
-                return buffer;
+                return angles;
             }
 
-            private void ReadHrtfDataset(long fileId, string datasetName)
+            private static float[][][] ReadImpulseResponses(IH5Group file, int measurements)
             {
-                long datasetId = H5D.open(fileId, datasetName);
-                if (datasetId < 0)
-                {
-                    Console.WriteLine($"Error opening dataset {datasetName}.");
-                    return;
-                }
+                var data = RequiredDataset(file, "Data.IR");
+                var dims = data.Space.Dimensions;
+                if (dims.Length != 3 || dims[0] != (ulong)measurements || dims[1] != 2 || dims[2] == 0)
+                    throw new InvalidDataException("Data.IR must contain two ear responses per source position.");
 
-                try
-                {
-                    long dataspaceId = H5D.get_space(datasetId);
-                    ulong[] dims = new ulong[3];
-                    H5S.get_simple_extent_dims(dataspaceId, dims, null);
-                    int measurements = (int)dims[0];
-                    int channels = (int)dims[1];
-                    int samples = (int)dims[2];
+                int length = checked((int)dims[2]);
+                var samples = data.Type.Class == H5DataTypeClass.FloatingPoint && data.Type.Size == 4
+                    ? data.Read<float[]>()
+                    : Array.ConvertAll(ReadNumbers(data), value => (float)value);
+                if (Array.Exists(samples, value => !float.IsFinite(value)))
+                    throw new InvalidDataException("Data.IR contains a non-finite or out-of-range sample.");
 
-                    float[,,] dataIR = new float[measurements, channels, samples];
-                    GCHandle handle = GCHandle.Alloc(dataIR, GCHandleType.Pinned);
-                    try
-                    {
-                        H5D.read(datasetId, H5T.NATIVE_FLOAT, H5S.ALL, H5S.ALL, H5P.DEFAULT, handle.AddrOfPinnedObject());
-                    }
-                    finally
-                    {
-                        handle.Free();
-                    }
-
-                    HRIR = new float[measurements][][];
-                    for (int i = 0; i < measurements; i++)
-                    {
-                        HRIR[i] = new float[channels][];
-                        for (int ch = 0; ch < channels; ch++)
-                        {
-                            HRIR[i][ch] = new float[samples];
-                            for (int k = 0; k < samples; k++)
-                                HRIR[i][ch][k] = dataIR[i, ch, k];
-                        }
-                    }
-                }
-                finally
+                var responses = new float[measurements][][];
+                for (int i = 0; i < measurements; i++)
                 {
-                    H5D.close(datasetId);
+                    int offset = i * 2 * length;
+                    responses[i] = new[]
+                    {
+                        samples[offset..(offset + length)],
+                        samples[(offset + length)..(offset + 2 * length)]
+                    };
                 }
+                return responses;
             }
 
             double[][] Loaded_Filter;
