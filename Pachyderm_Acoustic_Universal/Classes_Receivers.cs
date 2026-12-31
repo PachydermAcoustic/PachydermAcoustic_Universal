@@ -36,7 +36,7 @@ namespace Pachyderm_Acoustic
         /// A bank for storing all receiver objects.
         /// </summary>
         [Serializable]
-        public class Receiver_Bank
+        public class Receiver_Bank : IPersistentSimulationData
         {
             public Spherical_Receiver[] Rec_List;
             public Type Rec_Type;

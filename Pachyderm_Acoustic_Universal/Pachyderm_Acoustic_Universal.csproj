@@ -22,7 +22,7 @@
 		<EnableSourceControlManagerQueries>true</EnableSourceControlManagerQueries>
 	</PropertyGroup>
 	<ItemGroup>
-		<ProjectReference Include="..\..\Hare\Hare.csproj" />
+		<ProjectReference Include="..\..\..\Hare\Hare.csproj" />
 	</ItemGroup>
 	<ItemGroup>
 		<PackageReference Include="PureHDF" Version="2.2.0" />

@@ -388,101 +388,66 @@ namespace Pachyderm_Acoustic
 
                     PFrame = new Node[xDimt][][];// yDim, zDim];                               //pressure scalar field initialisation
 
-                    int threadct = System.Environment.ProcessorCount;
-                    List<System.Threading.Thread> T = new List<System.Threading.Thread>();
-
-                    //System.Threading.Tasks.Parallel.For(0, xDim, (x) =>
-                    //for (int x = 0; x < PFrame.Length; x++)
-                    for (int p = 0; p < threadct; p++)
+                    System.Threading.Tasks.Parallel.For(0, PFrame.Length, x =>
                     {
-                        T.Add(new System.Threading.Thread(proc_id =>
+                        int mod = x % 2;
+                        PFrame[x] = new Node[(int)(Math.Floor((double)yDimt / 2) + yDimt % 2 * mod)][];
+                        Random Rnd = new Random(x);
+                        for (int y = 0; y < PFrame[x].Length; y++)
                         {
-                            for (int x = (int)Math.Floor((double)((int)proc_id  * PFrame.Length) / threadct); x < Math.Floor((double)(((int)proc_id + 1) * PFrame.Length) / threadct); x++)
+                            PFrame[x][y] = new Node[(int)(Math.Floor((double)zDimt / 2) + zDimt % 2 * mod)];
+                            for (int z = 0; z < PFrame[x][y].Length; z++)
                             {
-                                int mod = x % 2;
-                                PFrame[x] = new Node[(int)(Math.Floor((double)yDimt / 2) + yDimt % 2 * mod)][];
-                                Random Rnd = new Random(x);
-                                for (int y = 0; y < PFrame[x].Length; y++)
+                                Point Loc = Acoustic_Compact_FDTD.RDD_Location(MinPt, x, y, z, dx, dy, dz); //new Point(MinPt.x + 2 * (((double)x - 0.5) * dx), MinPt.y + 2 * (((double)y + (0.5 - 0.5 * mod)) * dy), MinPt.z + 2 * (((double)z + (0.5 - 0.5 * mod)) * dz));
+                                if (Rm is Empty_Scene)
                                 {
-                                    PFrame[x][y] = new Node[(int)(Math.Floor((double)zDimt / 2) + zDimt % 2 * mod)];
-                                    for (int z = 0; z < PFrame[x][y].Length; z++)
+                                    List<Bound_Node.Boundary> BDir = new List<Bound_Node.Boundary>();
+                                    BDir.Add(Bound_Node.Boundary.AZNeg);
+                                    if (z == 0)
                                     {
-                                        Point Loc = Acoustic_Compact_FDTD.RDD_Location(MinPt, x, y, z, dx, dy, dz); //new Point(MinPt.x + 2 * (((double)x - 0.5) * dx), MinPt.y + 2 * (((double)y + (0.5 - 0.5 * mod)) * dy), MinPt.z + 2 * (((double)z + (0.5 - 0.5 * mod)) * dz));
-                                        if (Rm is Empty_Scene)
-                                        {
-                                            List<Bound_Node.Boundary> BDir = new List<Bound_Node.Boundary>();
-                                            BDir.Add(Bound_Node.Boundary.AZNeg);
-                                            if (z == 0)
-                                            {
-                                                PFrame[x][y][z] = new Bound_Node_RDD(Loc, rho0, dt, dx, Rm.Sound_speed(0), new int[] { x, y, z }, BDir);
-                                                lock (Bound) Bound.Add(PFrame[x][y][z] as Bound_Node_RDD);
-                                            }
-                                            else
-                                            {
-                                                PFrame[x][y][z] = new RDD_Node(Loc);//, rho0, dt, dx, Rm.Sound_speed, new int[] { x, y, z });
-                                            }
-                                        }
-                                        else
-                                        {
-                                            List<Environment.Material> abs;
-                                            List<Bound_Node.Boundary> BDir;
+                                        PFrame[x][y][z] = new Bound_Node_RDD(Loc, rho0, dt, dx, Rm.Sound_speed(0), new int[] { x, y, z }, BDir);
+                                        lock (Bound) Bound.Add(PFrame[x][y][z] as Bound_Node_RDD);
+                                    }
+                                    else
+                                    {
+                                        PFrame[x][y][z] = new RDD_Node(Loc);//, rho0, dt, dx, Rm.Sound_speed, new int[] { x, y, z });
+                                    }
+                                }
+                                else
+                                {
+                                    List<Environment.Material> abs;
+                                    List<Bound_Node.Boundary> BDir;
 
-                                            if (!Intersect_13Pt(Loc, SD.frequency, out BDir, out abs, ref Rnd))
-                                            {
-                                                PFrame[x][y][z] = new RDD_Node(Loc);//, rho0, dt, dx, Rm.Sound_speed, new int[] { x, y, z });
-                                            }
-                                            else
-                                            {
-                                                PFrame[x][y][z] = new Bound_Node_RDD_MaterialFilter(Loc, rho0, dt, dx, Rm.Sound_speed(0), new int[] { x, y, z }, abs, BDir); //abs,
-                                                //PFrame[x][y][z] = new Bound_Node_RDD(Loc, rho0, dt, dx, Rm.Sound_speed(0), new int[] { x, y, z }, BDir); //abs,
-                                                lock (Bound) Bound.Add(PFrame[x][y][z] as Bound_Node_RDD);
-                                            }
-                                        }
+                                    if (!Intersect_13Pt(Loc, SD.frequency, out BDir, out abs, ref Rnd))
+                                    {
+                                        PFrame[x][y][z] = new RDD_Node(Loc);//, rho0, dt, dx, Rm.Sound_speed, new int[] { x, y, z });
+                                    }
+                                    else
+                                    {
+                                        PFrame[x][y][z] = new Bound_Node_RDD_MaterialFilter(Loc, rho0, dt, dx, Rm.Sound_speed(0), new int[] { x, y, z }, abs, BDir); //abs,
+                                        //PFrame[x][y][z] = new Bound_Node_RDD(Loc, rho0, dt, dx, Rm.Sound_speed(0), new int[] { x, y, z }, BDir); //abs,
+                                        lock (Bound) Bound.Add(PFrame[x][y][z] as Bound_Node_RDD);
                                     }
                                 }
                             }
-                        }));
-                        T[p].Start(p);
-                    }//);
+                        }
+                    });
 
-                    foreach (System.Threading.Thread t in T) t.Join();
-
-                    //Node.Attenuation = Math.Sqrt(Math.Pow(10, -.1 * Rm.AttenuationPureTone(Bounds.Min_PT, SD.frequency) * dt));//PFrame[0][0][0].Pt, SD.frequency
-
-                    bool failed = false;
-                    //Make Mesh Templates:
-                    //Build_Mesh_Sections();
-                    //for (int x = 0; x < PFrame.Length; x++)
-                    //System.Threading.Tasks.Parallel.For(0, xDim, (x) =>
-                    //{
-
-                    T = new List<System.Threading.Thread>();
-
-                    for (int p = 0; p < threadct; p++)
+                    System.Threading.Tasks.Parallel.For(0, PFrame.Length, x =>
                     {
-                        T.Add(new System.Threading.Thread(proc_id =>
+                        for (int y = 0; y < PFrame[x].Length; y++)
                         {
-                            for (int x = (int)Math.Floor((double)((int)proc_id * PFrame.Length) / threadct); x < Math.Floor((double)(((int)proc_id + 1) * PFrame.Length) / threadct); x++)
+                            for (int z = 0; z < PFrame[x][y].Length; z++)
                             {
-                                for (int y = 0; y < PFrame[x].Length; y++)
-                                {
-                                    for (int z = 0; z < PFrame[x][y].Length; z++)
-                                    {
-                                        PFrame[x][y][z].Link_Nodes(ref PFrame, x, y, z);
-                                    }
-                                }
+                                PFrame[x][y][z].Link_Nodes(ref PFrame, x, y, z);
                             }
-                        }));
-                        T[p].Start(p);
-                    }
-
-                    foreach (System.Threading.Thread t in T) t.Join();
+                        }
+                    });
 
                     yDim = PFrame[0].Length;
                     zDim = PFrame[0][0].Length;
 
                     for (int i = 0; i < Bound.Count; i++) if (Bound[i] != null) Bound[i].Complete_Boundary();
-                    if (failed) return;
 
                     //Set up PML...
                     Layers = new Acoustic_Compact_FDTD.PML(no_of_Layers, max_Layer, PFrame, false);
@@ -2305,7 +2270,7 @@ namespace Pachyderm_Acoustic
                 }
             }
 
-            public class Microphone_Compact
+            public class Microphone_Compact : IPersistentSimulationData
             {
                 double[][] recording;
                 List<double[][]> storage = new List<double[][]>();

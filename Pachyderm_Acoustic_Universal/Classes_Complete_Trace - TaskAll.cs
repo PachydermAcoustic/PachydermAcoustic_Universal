@@ -226,7 +226,7 @@ namespace Pachyderm_Acoustic
             }
         }
 
-        ValueTask Prime;
+        private Task ConvergenceCompletion;
         List<ValueTask> MainRays = new List<ValueTask>();
         private Task RayCompletion;
 
@@ -265,7 +265,7 @@ namespace Pachyderm_Acoustic
             }
             else
             {
-                Prime = Calculate_Conv(_processorCt, Rnd.Next());//Task.Run(() => Calculate_Conv(_processorCt, Rnd.Next())));
+                ConvergenceCompletion = Calculate_Conv(_processorCt, Rnd.Next()).AsTask();
             }
         }
 
@@ -279,6 +279,7 @@ namespace Pachyderm_Acoustic
 
         public override System.Threading.ThreadState ThreadState()
         {
+            if (ConvergenceCompletion?.IsCompleted == true) ConvergenceCompletion.GetAwaiter().GetResult();
             if (!conclude) return System.Threading.ThreadState.Running;
             return System.Threading.ThreadState.Stopped;
         }

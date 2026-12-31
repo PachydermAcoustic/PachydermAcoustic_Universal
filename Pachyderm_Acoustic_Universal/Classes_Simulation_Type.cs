@@ -21,10 +21,13 @@ using System.Threading;
 
 namespace Pachyderm_Acoustic
 {
+    /// <summary>Result data that may be retained by reference between panel instances.</summary>
+    public interface IPersistentSimulationData { }
+
     /// <summary>
     /// The simulation type base class. All simulations will inherit this class in order to be passed to the Pach_Runsim_Command.
     /// </summary>
-    public abstract class Simulation_Type
+    public abstract class Simulation_Type : IPersistentSimulationData
     {
         public abstract string Sim_Type();
         public abstract void Begin();
