@@ -1125,7 +1125,7 @@ namespace Pachyderm_Acoustic
                 Sample50 = (int)Math.Floor(50.0 * R.SampleRate / 1000) + SampleStart;
                 Sample80 = (int)Math.Floor(80.0 * R.SampleRate / 1000) + SampleStart;
                 SampleInf = R.SampleCT;
-                Vis_Feedback.Update_Targets();
+                Vis_Feedback?.Update_Targets();
             }
 
             public override bool Check()
@@ -1187,7 +1187,7 @@ namespace Pachyderm_Acoustic
 
                 if (count > 5) return true;
 
-                _Vis_Feedback.Fill(string.Format("Impulse response Status - T30 = {0}, Diff = {1}%", T30New, (1 - T30New / T30Old) * 100), new double[] {conv1, conv2, convinf }, base.check_no, IR);
+                _Vis_Feedback?.Fill(string.Format("Impulse response Status - T30 = {0}, Diff = {1}%", T30New, (1 - T30New / T30Old) * 100), new double[] {conv1, conv2, convinf }, base.check_no, IR);
 
                 T30Old = T30New;
                 return false;
