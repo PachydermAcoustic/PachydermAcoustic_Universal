@@ -1563,17 +1563,18 @@ namespace Pachyderm_Acoustic
             //Identify whether the Origin is inside the voxel grid...
             //double Sumlength = R.t_sum;
 
+            Point temp_Origin = new Point(R.x, R.y, R.z);
+
             if (!OBox.IsPointInBox(R.x, R.y, R.z))
             {
                 double t0 = 0;
-                Point temp = new Point(R.x, R.y, R.z);
-                if (!OBox.Intersect(R, ref t0, ref temp)) return;
+                if (!OBox.Intersect(R, ref t0, ref temp_Origin)) return;
             }
 
             //Identify where the ray enters the voxel grid...
-            X = (int)Math.Floor((R.x - OBox.Min_PT.x) / VoxelDims.x);
-            Y = (int)Math.Floor((R.y - OBox.Min_PT.y) / VoxelDims.y);
-            Z = (int)Math.Floor((R.z - OBox.Min_PT.z) / VoxelDims.z);
+            X = (int)Math.Floor((temp_Origin.x - OBox.Min_PT.x) / VoxelDims.x);
+            Y = (int)Math.Floor((temp_Origin.y - OBox.Min_PT.y) / VoxelDims.y);
+            Z = (int)Math.Floor((temp_Origin.z - OBox.Min_PT.z) / VoxelDims.z);
 
             Xend = (int)Math.Floor((EndPt.x - OBox.Min_PT.x) / VoxelDims.x);
             Yend = (int)Math.Floor((EndPt.y - OBox.Min_PT.y) / VoxelDims.y);
@@ -1592,54 +1593,54 @@ namespace Pachyderm_Acoustic
             if (Z >= VoxelCtZ) Z = VoxelCtZ - 1;
 
             ///
-            if ((R.x < 0 && X < Xend) || (R.x >= 0 && X > Xend)) return;
-            if ((R.y < 0 && Y < Yend) || (R.y >= 0 && Y > Yend)) return;
-            if ((R.z < 0 && Z < Zend) || (R.z >= 0 && Z > Zend)) return;
+            if ((R.dx < 0 && X < Xend) || (R.dx >= 0 && X > Xend)) return;
+            if ((R.dy < 0 && Y < Yend) || (R.dy >= 0 && Y > Yend)) return;
+            if ((R.dz < 0 && Z < Zend) || (R.dz >= 0 && Z > Zend)) return;
             ///
 
-            if (R.x < 0)
+            if (R.dx < 0)
             {
                 OutX = -1;
                 stepX = -1;
-                tMaxX = (Voxels[X, Y, Z].Min_PT.x - R.x) / R.x;
-                tDeltaX = VoxelDims.x / R.x * stepX;
+                tMaxX = (Voxels[X, Y, Z].Min_PT.x - temp_Origin.x) / R.dx;
+                tDeltaX = VoxelDims.x / R.dx * stepX;
             }
             else
             {
                 OutX = VoxelCtX;
                 stepX = 1;
-                tMaxX = (Voxels[X, Y, Z].Max_PT.x - R.x) / R.x;
-                tDeltaX = VoxelDims.x / R.x * stepX;
+                tMaxX = (Voxels[X, Y, Z].Max_PT.x - temp_Origin.x) / R.dx;
+                tDeltaX = VoxelDims.x / R.dx * stepX;
             }
 
-            if (R.y < 0)
+            if (R.dy < 0)
             {
                 OutY = -1;
                 stepY = -1;
-                tMaxY = (Voxels[X, Y, Z].Min_PT.y - R.y) / R.y;
-                tDeltaY = VoxelDims.y / R.y * stepY;
+                tMaxY = (Voxels[X, Y, Z].Min_PT.y - temp_Origin.y) / R.dy;
+                tDeltaY = VoxelDims.y / R.dy * stepY;
             }
             else
             {
                 OutY = VoxelCtY;
                 stepY = 1;
-                tMaxY = (Voxels[X, Y, Z].Max_PT.y - R.y) / R.y;
-                tDeltaY = VoxelDims.y / R.y * stepY;
+                tMaxY = (Voxels[X, Y, Z].Max_PT.y - temp_Origin.y) / R.dy;
+                tDeltaY = VoxelDims.y / R.dy * stepY;
             }
 
-            if (R.z < 0)
+            if (R.dz < 0)
             {
                 OutZ = -1;
                 stepZ = -1;
-                tMaxZ = (Voxels[X, Y, Z].Min_PT.z - R.z) / R.z;
-                tDeltaZ = VoxelDims.z / R.z * stepZ;
+                tMaxZ = (Voxels[X, Y, Z].Min_PT.z - temp_Origin.z) / R.dz;
+                tDeltaZ = VoxelDims.z / R.dz * stepZ;
             }
             else
             {
                 OutZ = VoxelCtZ;
                 stepZ = 1;
-                tMaxZ = (Voxels[X, Y, Z].Max_PT.z - R.z) / R.z;
-                tDeltaZ = VoxelDims.z / R.z * stepZ;
+                tMaxZ = (Voxels[X, Y, Z].Max_PT.z - temp_Origin.z) / R.dz;
+                tDeltaZ = VoxelDims.z / R.dz * stepZ;
             }
 
             do
@@ -1681,7 +1682,7 @@ namespace Pachyderm_Acoustic
                         tMaxZ = tMaxZ + tDeltaZ;
                     }
                 }
-            } while (X != Xend && Y != Yend && Z != Zend);
+            } while (X != Xend || Y != Yend || Z != Zend);
         }
 
         /// <summary>

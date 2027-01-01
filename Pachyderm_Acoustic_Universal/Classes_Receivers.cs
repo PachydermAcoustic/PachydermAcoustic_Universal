@@ -731,7 +731,7 @@ namespace Pachyderm_Acoustic
                 Sound_Speed = C_Sound_in;
                 Rho_C = C_Sound_in * rho;
                 Atten = (double[])Attenuation.Clone();
-                SizeMod = 1 / Math.PI;
+                SizeMod = 1.5 / Math.PI;
                 Recs = new Directional_Histogram(SampleRate, CO_Time, Atten.Length);
                 Reflection_Analysis_Data = new double[3][][];
                 Reflection_Analysis_Data[0] = new double[Atten.Length][];
@@ -760,7 +760,7 @@ namespace Pachyderm_Acoustic
                 Origin = Center;
                 Sound_Speed = C_Sound_in;
                 Atten = room.Attenuation(Center);
-                SizeMod = 1 / Math.PI;
+                SizeMod = 1.5 / Math.PI;
                 Recs = new Directional_Histogram(SampleRate, CO_Time);
                 Reflection_Analysis_Data = new double[3][][];
                 Reflection_Analysis_Data[0] = new double[8][];
