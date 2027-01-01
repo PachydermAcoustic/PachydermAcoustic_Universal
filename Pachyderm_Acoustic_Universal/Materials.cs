@@ -16,7 +16,9 @@
 //'License along with Pachyderm-Acoustic; if not, write to the Free Software 
 //'Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA. 
 
+using System;
 using System.Collections.Generic;
+using System.IO;
 
 namespace Pachyderm_Acoustic
 {
@@ -25,6 +27,8 @@ namespace Pachyderm_Acoustic
     /// </summary>
     public class Acoustics_Library
     {
+        private bool absorptionLibraryReadable;
+
         public List<Material> Abs_List = new List<Material>();
         public List<Material> TL_List = new List<Material>();
 
@@ -42,35 +46,39 @@ namespace Pachyderm_Acoustic
         {
             Abs_List.Clear();
             TL_List.Clear();
-            System.IO.StreamReader ML_Reader;
+            absorptionLibraryReadable = false;
             try
             {
                 string MLPath = System.IO.Path.Combine(Pach_Properties.Instance.Lib_Path, "Pach_Materials_Library.txt");
-                ML_Reader = new System.IO.StreamReader(MLPath);
+                using var ML_Reader = new System.IO.StreamReader(MLPath);
                 do
                 {
                     try
                     {
                         string Material = ML_Reader.ReadLine();
-                        string[] D_Mat = Material.Split(new char[] { ':' });
+                        if (Material == null) break;
+                        string[] D_Mat = Material.Split(':', 2);
+                        if (D_Mat.Length != 2) continue;
                         string Name = D_Mat[0].Trim();
                         string Abs_Code = D_Mat[1].Trim();
+                        if (Abs_Code.Length != 16 && Abs_Code.Length != 24 && Abs_Code.Length != 72) continue;
                         Abs_Code += "00000000000000000000000000000000";
                         double[] Abs = new double[8];
                         double[] Sct = new double[8];
                         double[] Trns = new double[8];
                         Utilities.PachTools.DecodeAcoustics(Abs_Code, ref Abs, ref Sct, ref Trns);
-                        for(int i = 0; i <  Abs.Length; i++) { Abs[i] *= 100; }
+                        for(int i = 0; i <  Abs.Length; i++) { Abs[i] = Math.Round(Abs[i] * 100, 1); }
                         this.Add_Unique_Abs(Name, Abs);
                     }
-                    catch (System.Exception)
-                    { continue; }
+                    catch (FormatException) { }
                 } while (!ML_Reader.EndOfStream);
-                ML_Reader.Close();
+                absorptionLibraryReadable = true;
             }
-            catch (System.Exception)
+            catch (FileNotFoundException)
             {
+                absorptionLibraryReadable = true;
             }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException) { }
 
             System.IO.StreamReader IL_Reader;
             try
@@ -104,6 +112,7 @@ namespace Pachyderm_Acoustic
 
         public void Add_Unique_Abs(string Name, double[] Abs)
         {
+            Material material = new Material(Name, Abs);
             for (int i = 0; i < Abs_List.Count; i++)
             {
                 if (!string.Equals(Abs_List[i].Name, Name, System.StringComparison.OrdinalIgnoreCase)) continue;
@@ -111,7 +120,7 @@ namespace Pachyderm_Acoustic
                 break;
             }
 
-            Abs_List.Add(new Material(Name, Abs));
+            Abs_List.Add(material);
         }
 
         public void Delete_Abs(string Name)
@@ -140,12 +149,9 @@ namespace Pachyderm_Acoustic
         /// </summary>
         public void Save_Abs_Library()
         {
-            //Enter an external file saver here... 
+            if (!absorptionLibraryReadable) throw new IOException("The absorption library could not be read.");
             string MLPath = System.IO.Path.Combine(Pach_Properties.Instance.Lib_Path, "Pach_Materials_Library.txt");
-
-            System.IO.StreamWriter Writer;
-            Writer = new System.IO.StreamWriter(MLPath);
-
+            using var Writer = new StringWriter();
             for (int i = 0; i < Abs_List.Count; i++)
             {
                 string Entry = Abs_List[i].Name + ':';
@@ -154,13 +160,23 @@ namespace Pachyderm_Acoustic
                 int[] trns = new int[1];
                 for (int oct = 0; oct < Abs_List[i].Values.Length; oct++)
                 {
-                    abs[oct] = (int)(Abs_List[i].Values[oct] * 10);
+                    abs[oct] = (int)Math.Round(Abs_List[i].Values[oct] * 10);
                 }
                 string Abs_Code = Utilities.PachTools.EncodeAcoustics(abs, sct, trns);
                 Entry += Abs_Code.Substring(0, Abs_List[i].Values.Length * 3);
                 Writer.WriteLine(Entry);
             }
-            Writer.Close();
+
+            string temporary = MLPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, Writer.ToString());
+                File.Move(temporary, MLPath, true);
+            }
+            finally
+            {
+                if (File.Exists(temporary)) File.Delete(temporary);
+            }
         }
 
         /// <summary>
@@ -179,6 +195,7 @@ namespace Pachyderm_Acoustic
 
         public void Add_Unique_TL(string Name, double[] TL)
         {
+            if (TL == null || TL.Length != 8) throw new ArgumentException("Isolation presets require eight octave-band values.", nameof(TL));
             for (int i = 0; i < TL_List.Count; i++)
             {
                 if (!string.Equals(TL_List[i].Name, Name, System.StringComparison.OrdinalIgnoreCase)) continue;
@@ -262,10 +279,11 @@ namespace Pachyderm_Acoustic
         /// constructor
         /// </summary>
         /// <param name="nym">the name of the material</param>
-        /// <param name="Abs">the absorption coefficients, from 62.5 Hz.[0] to 8 khz.[7]</param>
+        /// <param name="vals">Eight octave-band values or 24 third-octave absorption values.</param>
         public Material(string nym, double[] vals)
         {
-            if (vals.Length != 8) throw new System.Exception("Material properties must be specified for all octave bands form 63 to 8k.");
+            if (vals == null || (vals.Length != 8 && vals.Length != 24))
+                throw new ArgumentException("Provide eight octave-band or 24 third-octave values.", nameof(vals));
             Name = nym;
             Values = vals;
         }
